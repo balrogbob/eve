@@ -1,0 +1,11 @@
+﻿{
+    "schema":  "eve.samples/1",
+    "vrm":  [
+                {
+                    "name":  "VRM1_Constraint_Twist_Sample.vrm",
+                    "url":  "./samples/VRM1_Constraint_Twist_Sample.vrm",
+                    "bytes":  10776032
+                }
+            ],
+    "note":  "development VRMs fetched by scripts/fetch_assets.ps1; the user avatar lives at data/uploads/avatar.vrm and is served from /api/avatar"
+}

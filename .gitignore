@@ -1,0 +1,27 @@
+# runtime state, generated assets and build scratch
+data/
+logs/
+build/
+work/
+*.pyc
+__pycache__/
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+.vs/
+
+llama.cpp-b13368/
+llama-b13368-bin-win-vulkan-x64/
+release/
+
+# the local model weights and the llama.cpp binaries live next to the code, not in git
+*.gguf
+llama-b*-bin-win-*/
+
+# the vendored web assets are fetched by scripts/fetch_assets.ps1
+web/vendor/
+web/samples/*.vrm
+
+# secrets
+.env

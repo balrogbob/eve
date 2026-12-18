@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Eve</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="stylesheet" href="/css/app.css">
+
+<!--
+  Boot guard. Runs before the import map element below is parsed, so it can pick the CDN
+  import map (document.write inserts it first, which makes it the map the browser uses) when
+  the URL says ?cdn=1. In the default case nothing is written and the local map below is the
+  only one, which is what "python -m http.server" from the web/ directory needs.
+-->
+<script>
+(function () {
+  var q = new URLSearchParams(location.search);
+  var CDN = "https://cdn.jsdelivr.net/npm/";
+  var THREE_VER = "0.187.0";
+  var VRM_VER = "3.6.1";
+  var useCdn = q.get("cdn") === "1";
+  window.__EVE = {
+    boot: false,
+    cdn: useCdn,
+    mock: q.get("mock") === "1",
+    started: performance.now(),
+    entries: [],
+    dropped: 0
+  };
+
+  // capture console traffic: the harness that opens this page reads the DOM, not the devtools
+  (function () {
+    var original = { warn: console.warn, error: console.error, log: console.log };
+    function push(level, args) {
+      try {
+        var text = Array.prototype.join.call(args, " ");
+        window.__EVE.entries.push({ level: level, text: text.slice(0, 400), at: Date.now() });
+        if (window.__EVE.entries.length > 120) { window.__EVE.entries.shift(); }
+      } catch (e) { /* never break the caller */ }
+    }
+    console.warn = function () { push("warn", arguments); original.warn.apply(console, arguments); };
+    console.error = function () { push("error", arguments); original.error.apply(console, arguments); };
+    console.log = function () { push("log", arguments); original.log.apply(console, arguments); };
+    window.addEventListener("unhandledrejection", function (ev) {
+      push("error", ["unhandled rejection: " + ((ev.reason && ev.reason.message) || ev.reason)]);
+    });
+  })();
+
+  function overlay() { return document.getElementById("fatal-overlay"); }
+
+  function showFatal(title, detail, retryCdn) {
+    var box = overlay();
+    if (!box) { return; }
+    box.classList.add("show");
+    var t = box.querySelector("[data-fatal=title]");
+    var d = box.querySelector("[data-fatal=detail]");
+    var btn = box.querySelector("[data-fatal=retry]");
+    // keep the first (most specific) title, but always append what the console saw
+    if (!window.__EVE.fatalShown) {
+      if (t) { t.textContent = title || "Eve could not start"; }
+      window.__EVE.fatalShown = true;
+    }
+    var lines = [];
+    var seen = window.__EVE.fatalDetails || (window.__EVE.fatalDetails = []);
+    if (detail) { seen.push(detail); }
+    try {
+      lines = (window.__EVE.entries || []).slice(-14).map(function (e) {
+        return e.level.toUpperCase() + ": " + e.text;
+      });
+    } catch (e) { /* ignore */ }
+    if (d) {
+      d.textContent = seen.concat(lines).join("\n\n");
+    }
+    if (btn) {
+      btn.hidden = !retryCdn;
+      btn.onclick = function () {
+        var u = new URL(location.href);
+        u.searchParams.set("cdn", "1");
+        location.href = u.toString();
+      };
+    }
+  }
+  window.__eveFatal = showFatal;
+
+  if (useCdn) {
+    document.write(
+      '<script type="importmap">' +
+      '{"imports":{"three":"' + CDN + "three@" + THREE_VER + '/build/three.module.js",' +
+      '"three/addons/":"' + CDN + "three@" + THREE_VER + '/examples/jsm/",' +
+      '"@pixiv/three-vrm":"' + CDN + "@pixiv/three-vrm@" + VRM_VER + '/lib/three-vrm.module.js"}}' +
+      "<\/script>"
+    );
+  }
+
+  // a module script that 404s or throws on import fires an error event on the element
+  window.addEventListener("error", function (ev) {
+    var el = ev.target;
+    if (!el) { return; }
+    if (ev.message) {
+      try {
+        window.__EVE.entries.push({
+          level: "error",
+          text: ev.message + " at " + (ev.filename || "?") + ":" + (ev.lineno || 0),
+          at: Date.now()
+        });
+      } catch (e) { /* ignore */ }
+    }
+    if (el.tagName === "SCRIPT" || el.tagName === "LINK") {
+      var src = el.src || el.href || "unknown";
+      showFatal(
+        "A module or stylesheet failed to load",
+        src + " - if this is web/vendor, run scripts/fetch_assets.ps1, then reload. " +
+        "The page can also try the pinned CDN build instead.",
+        el.tagName === "SCRIPT"
+      );
+    }
+  }, true);
+
+  // if main.js never announces itself, something in front of it died silently
+  window.setTimeout(function () {
+    if (!window.__EVE.boot) {
+      showFatal(
+        "Eve never finished booting",
+        "js/main.js did not report in. Open the console for the exact error. If web/vendor is " +
+        "missing, run scripts/fetch_assets.ps1 (idempotent, uses curl.exe) and reload.",
+        true
+      );
+    }
+  }, 8000);
+})();
+</script>
+
+<!--IMPORTMAP-->
+<script type="importmap">
+{"imports":{
+  "three": "/vendor/three/build/three.module.js",
+  "three/addons/": "/vendor/three/examples/jsm/",
+  "@pixiv/three-vrm": "/vendor/three-vrm/three-vrm.module.js"
+}}</script>
+</head>
+
+<body data-mock="0">
+<div id="app">
+
+  <!-- 3D viewport, the dominant surface -->
+  <canvas id="viewport" aria-label="Eve viewport"></canvas>
+  <div id="vignette" aria-hidden="true"></div>
+
+  <header id="topbar">
+    <div class="brand">
+      <span class="dot" id="brand-dot"></span>
+      <span class="name">EVE</span>
+      <span class="sub" id="brand-sub">body offline</span>
+    </div>
+    <div class="cam-modes" id="cam-modes" role="group" aria-label="camera mode">
+      <button type="button" data-cam="orbit" title="free orbit (1)">orbit</button>
+      <button type="button" data-cam="third" title="follow the body (2)">third</button>
+      <button type="button" data-cam="first" title="body eyes (3)">first</button>
+      <button type="button" data-cam="front" title="stored view (4)">front</button>
+    </div>
+    <div class="top-right">
+      <span class="chip ghost" id="fps-chip" title="frames per second">--</span>
+      <button type="button" class="icon" id="btn-help" title="keys (?)">?</button>
+      <button type="button" class="icon" id="btn-drawer" title="engine controls (c)">controls</button>
+    </div>
+  </header>
+
+  <div id="looking" hidden><span class="spin"></span>Eve is looking through this window</div>
+  <div id="offline-banner" hidden>event stream down - reconnecting</div>
+
+  <!-- chat and activity -->
+  <aside id="chat-panel" class="panel">
+    <div class="panel-head">
+      <span>conversation</span>
+      <div class="spacer"></div>
+      <button type="button" class="mini" id="btn-interrupt" title="stop speaking and abandon the turn (escape)">interrupt</button>
+      <button type="button" class="mini" id="btn-act-toggle" title="show the activity feed">activity</button>
+    </div>
+    <div id="chat-log" class="panel-body" tabindex="0"></div>
+    <div id="act-feed" class="panel-body alt" hidden></div>
+    <div class="mic-row">
+      <button type="button" id="btn-mic" title="hold to talk (space), click to toggle">
+        <span id="mic-label">hold to talk</span>
+      </button>
+      <div class="meter" id="mic-meter" title="microphone level"><i></i></div>
+      <label class="tiny" id="mic-mode" title="send the recognised text straight away">
+        <input type="checkbox" id="mic-send"> auto-send
+      </label>
+    </div>
+    <form id="chat-form">
+      <textarea id="chat-input" rows="1" placeholder="talk to Eve (Enter to send)" spellcheck="false"></textarea>
+      <button type="submit" id="btn-send" title="send">send</button>
+    </form>
+  </aside>
+
+  <!-- world inspector -->
+  <aside id="world-panel" class="panel">
+    <div class="panel-head">
+      <span>world</span>
+      <div class="spacer"></div>
+      <span class="tag" id="world-rev">rev -</span>
+      <button type="button" class="mini" id="btn-navmesh" title="navmesh overlay (n)">nav</button>
+      <button type="button" class="mini" id="btn-grid" title="grid (g)">grid</button>
+    </div>
+    <div class="panel-body" id="obj-list"></div>
+    <div id="obj-detail">
+      <div class="row"><span class="k">selected</span><span class="v" id="det-id">none</span></div>
+      <div class="row"><span class="k">pos</span><span class="v" id="det-pos">-</span></div>
+      <div class="row actions">
+        <button type="button" class="mini" data-act="lift">lift</button>
+        <button type="button" class="mini" data-act="drop">drop</button>
+        <button type="button" class="mini" data-act="hide">hide</button>
+        <button type="button" class="mini" data-act="delete">delete</button>
+      </div>
+      <div class="row"><span class="k">place on</span><span class="v"><select id="det-surface"></select></span></div>
+    </div>
+  </aside>
+
+  <!-- status bar -->
+  <footer id="statusbar">
+    <span class="stat" data-k="omni">omni --</span>
+    <span class="stat" data-k="brain">brain --</span>
+    <span class="stat" data-k="audio">audio --</span>
+    <span class="stat" data-k="world">world --</span>
+    <span class="stat" data-k="body">body --</span>
+    <span class="stat grow" data-k="gpu">gpu --</span>
+    <span class="stat" data-k="client">client --</span>
+    <span class="stat" data-k="avatar">avatar --</span>
+  </footer>
+
+  <!-- engine controls drawer -->
+  <section id="drawer" aria-hidden="true">
+    <div class="drawer-head">
+      <span>engine controls</span>
+      <div class="spacer"></div>
+      <button type="button" class="mini" id="btn-drawer-close">close</button>
+    </div>
+    <div class="drawer-body" id="drawer-body"><!-- built by js/controls.js --></div>
+    <div class="drawer-foot">
+      <button type="button" class="wide" id="btn-apply">Apply</button>
+      <button type="button" class="wide" id="btn-restart-omni">Restart omni</button>
+    </div>
+  </section>
+
+  <div id="toasts" aria-live="polite"></div>
+
+  <div id="help-overlay" hidden>
+    <h3>keys</h3>
+    <table>
+      <tr><td>space (hold)</td><td>push to talk</td></tr>
+      <tr><td>enter</td><td>send the chat line</td></tr>
+      <tr><td>1 2 3 4</td><td>camera orbit / third / first / front</td></tr>
+      <tr><td>n</td><td>navmesh overlay</td></tr>
+      <tr><td>g</td><td>grid</td></tr>
+      <tr><td>f</td><td>fullscreen</td></tr>
+      <tr><td>c</td><td>engine controls</td></tr>
+      <tr><td>escape</td><td>stop speech, drop the selection</td></tr>
+      <tr><td>drag</td><td>move the selected object (sends a move op)</td></tr>
+      <tr><td>?</td><td>this list</td></tr>
+    </table>
+  </div>
+
+  <div id="fatal-overlay">
+    <div class="fatal-card">
+      <h2 data-fatal="title">Eve could not start</h2>
+      <p data-fatal="detail"></p>
+      <p class="hint">
+        Vendor the assets once, then reload:<br>
+        <code>powershell -ExecutionPolicy Bypass -File scripts/fetch_assets.ps1</code>
+      </p>
+      <button type="button" data-fatal="retry" hidden>retry from the pinned CDN</button>
+    </div>
+  </div>
+
+</div>
+
+<noscript><p id="noscript">Eve needs JavaScript and WebGL2.</p></noscript>
+<script type="module" src="/js/main.js"></script>
+</body>
+</html>
