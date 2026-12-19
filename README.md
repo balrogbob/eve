@@ -155,6 +155,19 @@ Sync Procibattle when new kits land (new assets, new level features):
 variables win over the file; `EVE_<KEY>` is the name of every key. The settings drawer edits the
 same values live, and `python -m eve config <key> <value>` does it from a terminal.
 
+Two settings exist because of how this rig actually behaves. `gui_browser` defaults to `auto`,
+which prefers **Firefox, then Edge, then Chrome**: the 3D world wants hardware acceleration, and
+Python's own browser lookup fails on Windows because the registry names the install
+`Firefox-308046B0AF4A39CB`. `brain_timeout_s` is **300 s** because a local model that is also
+serving something else queues your request behind it; do not turn it down to a "sensible" API
+timeout, that is exactly the case it exists for.
+
+The token budgets follow the model instead of guessing: `brain_context` is learned from the endpoint's `GET /v1/models` at boot (it is editable, and a value you set by hand is never overwritten), the output budget defaults to one eighth of it, and the thinking budget to three quarters of that. All three are number fields in the drawer's brain section, so a model that needs more thinking gets it without a restart - and the seven eighths left over are what the room description and the history are written into.
+
+Motion and skills add: `avatar_motion`, `motion_idle`, `motion_blend`, `avatar_body`,
+`skills_enabled`, `skills_in_prompt`, `context_compact`, `compact_trigger_fraction` and
+`compact_keep_fraction` - all of them in the drawer as well as in the env file.
+
 Grouped keys: body (`omni_*`), interface (`gui_host`, `gui_port`, `gui_browser` `auto|firefox|chrome|edge|none`, `log_level`), brain (`brain_*`, brain (`brain_*`), voice (`voice_*`, `vad_gain`, `barge_gain`,
 `barge_in`, `mic_device`, `output_device`, `loopback_*`), sight (`screen_watch_s`, `vision_max_w`,
 `video_max_s`, `camera_device`), agency (`action_policy` `ask|auto|off`, `workspace`,
@@ -252,13 +265,46 @@ eve/
 | Eve hears nothing | `EVE_MIC_DEVICE` is a substring match; the physical mic is `Microphone (2- High Definition Audio Device)`. The default endpoint is `Microphone (Virtual Desktop Audio)` (the Quest) |
 | barge-in cuts her off constantly | there is no acoustic echo cancellation: leave `EVE_BARGE_IN=false`, or raise `EVE_BARGE_GAIN` |
 | avatar does not appear | run `.\scripts\fetch_assets.ps1`, then check `GET /api/avatar`; drop your own `.vrm` onto the page or pick it in the drawer |
+| she insists something is not in the room | `python -m eve world describe` prints exactly what the brain is told about the room and how much space it was given. If the list ends in `(...)` then raise `EVE_BRAIN_CONTEXT` (what the endpoint should have reported) or `EVE_WORLD_CONTEXT_CHARS` |
+| she answers and then says nothing | a reasoning model spent the whole output budget thinking and never started the answer. The drawer's brain section has `context`, `output tokens` and `thinking cap`; the defaults are an eighth of the context and three quarters of that, a truncation is retried once with more room, and if it happens twice she says so out loud instead of going quiet |
+| her arms point at the sky or she will not stop walking | the clips were authored for the pack's own rigs: choose one in the drawer's body picker, or lower `motion_blend` |
+| a skill does nothing | the folder needs `SKILL.md` (or a README) at its top level; `GET /api/skills` says which folders are loadable |
 | room looks empty | `python -m eve world build --asset interior/room --variant tavern --seed 7`, or press Load in the drawer |
 | a new Procibattle asset breaks things | `.\scripts\sync_procibattle.ps1` verifies the bridge; `eve/procibridge.py` is the only file to adjust |
 | VRAM pressure | `EVE_OMNI_CTX=8192`; the level and props live in browser VRAM/system RAM, not the Arc |
 
+## The motion pack, skills, and a long session
+
+**Motion.** `scripts/fetch_vrm_pack.ps1` downloads 36 BVH clips and the six VRM rigs they were
+authored for (from https://github.com/balrogbob/VRM-Assets-Pack-For-eve - Mixamo animations
+converted by SystemAnimatorOnline, models shared by Nitral; provenance in
+`web/animations/CREDITS.md`). `scripts/bvh_pack.py` turns each one into a few tens of kilobytes of
+quantised joint tracks, keeping the animation's own euler order rather than assuming one, and
+records the authored body (hips to head 0.544 m, hips to floor 1.123 m) so the renderer can fit its
+stride instead of trusting a unit. Clips are grouped as idle, posture, move, action and emotion, and
+the manifest says which verb triggers which: lifting a bottle makes her reach for it, placing one
+makes her set it down, `look_around` gives her the curious lean, and an expression drags the
+shoulders with it. **She does not have to ask.** The clip names also become the choices in
+`set_gesture`, so a machine without the pack offers fewer gestures rather than names that do nothing.
+
+**Skills.** Drop a folder with a `SKILL.md` (front matter with `name`, `description`, `use_when`,
+then the instructions) into `data/skills/`, or install one from the drawer - a folder upload, or a
+zip. Every prompt carries one line per skill; the body is only read when she calls `use_skill`, and
+the guides beside it with `skill_file`. That is the whole cost model: an index is cheap, a document
+is not.
+
+**A long session.** When the prompt reaches seven eighths of the model's advertised context, Eve
+asks the brain to write a handoff document, saves it to the **OS temp folder** (not the workspace),
+and continues with the newest fifth of the window kept word for word plus that document. The fraction
+follows your reply budget rather than a fixed number: at a quarter spent on output, the trigger
+moves to three quarters. If a compaction returns nothing, the history is left exactly as it was.
+
 ## Limits, honestly
 
 * The omni model is a non-reasoning 2B: it labels, transcribes and speaks. Judgment is the brain's job.
+* Its view is one narrow cone from the top of her head, so it is used for *reading* detail and never
+  for proving absence. We generate the room, so the injected world list is the authority on what is
+  there; the list is sized by the brain's advertised context window (`eve world describe` shows it).
 * No acoustic echo cancellation, so the default is half-duplex: the mic is ignored while she talks.
 * Prop physics is gravity plus surfaces plus walls: no stacking, no jointed objects, no navmesh
   pathfinding yet (`walk_to` is a straight line, clamped to the room).

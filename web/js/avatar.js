@@ -440,6 +440,8 @@ export function createAvatar({ engine, ui = null, quality = {}, dracoPath = DRAC
     if (patch.yaw !== undefined) { tgt.yaw = num(patch.yaw, tgt.yaw); }
     if (patch.scale !== undefined) { tgt.scale = clamp(num(patch.scale, tgt.scale), 0.05, 8); }
     if (patch.look !== undefined) { avatar.setLook(patch.look); }
+    // walking is a glide; a jump across the room is a teleport and should not be walked off
+    if (!snap && Math.hypot(tgt.x - cur.x, tgt.z - cur.z) > 1.5) { snap = true; }
     if (snap) { applyTransform(1); walk.active = false; }
   };
 
@@ -782,7 +784,19 @@ export function createAvatar({ engine, ui = null, quality = {}, dracoPath = DRAC
   };
 
   // ---------------------------------------------------------------- hands
-  avatar.handNode = (side = "right") => bone(side === "left" ? "leftHand" : "rightHand");
+  // the RAW hand is the one the skinned mesh follows. The normalized rig is for posing only, and it
+  // does not move when a clip, a spring bone or a bone constraint animates the skeleton - so an
+  // object parented to it hangs in the air where the rest pose used to be.
+  avatar.handNode = (side = "right") => {
+    const name = side === "left" ? "leftHand" : "rightHand";
+    if (vrm && vrm.humanoid && vrm.humanoid.getRawBoneNode) {
+      try {
+        const raw = vrm.humanoid.getRawBoneNode(name);
+        if (raw) { return raw; }
+      } catch (e) { /* a rig without that bone falls through */ }
+    }
+    return bone(name);
+  };
 
   avatar.attach = function attach(object3D, side = "right") {
     const node = avatar.handNode(side);
@@ -793,8 +807,17 @@ export function createAvatar({ engine, ui = null, quality = {}, dracoPath = DRAC
       holder.userData.holdFallback = object3D;
       return true;
     }
-    object3D.updateWorldMatrix(true, false);
+    node.updateWorldMatrix(true, false);
+    const origin = new THREE.Vector3(0, 0, 0).applyMatrix4(node.matrixWorld);
+    const unit = new THREE.Vector3(1, 1, 1).applyMatrix4(node.matrixWorld);
+    const handScale = Math.max(1e-4, unit.distanceTo(origin) / Math.sqrt(3));
     node.add(object3D);
+    // the server's pos for a held object is where it was picked up, which can be metres from her:
+    // a held thing belongs in the palm, so park it at the wrist in the hand's own frame and undo the
+    // rig scale so it keeps the size the level gave it
+    object3D.position.set(0.01 / handScale, 0.02 / handScale, 0.03 / handScale);
+    object3D.quaternion.identity();
+    object3D.scale.setScalar(1 / handScale);
     hand[side] = object3D;
     return true;
   };

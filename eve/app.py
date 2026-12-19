@@ -13,10 +13,12 @@ import time
 import uuid
 from pathlib import Path
 
-from . import brain as brain_mod
+from . import brain as brain_mod  # noqa
 from . import hub as hub_mod
 from . import log, media as M
 from . import memory as memory_mod
+from . import motion as motion_mod
+from . import skills as skills_mod
 from . import omni as omni_mod
 from . import procibridge, tools as tools_mod
 from . import transcript as transcript_mod
@@ -46,11 +48,15 @@ class Eve:
         self.bridge = procibridge.Bridge(self.cfg)
         self.transcript = transcript_mod.Transcript(self.paths["sessions"], session, self.media)
         self.world = world_mod.World(self.cfg, self.media, self.bridge, emit=self.emit)
+        self.motion = motion_mod.MotionPack(self.paths["web"],
+                                uploads=self.paths["uploads"] / "avatar.vrm")
+        self.skills = skills_mod.Skills(self.paths["skills"])
         self._approvals: dict[str, dict] = {}
         self._frames: dict[str, dict] = {}
         self.confirm = self._confirm_default
         self.tools = tools_mod.Tools(self.cfg, self.omni, self.world, self.memory, self.media,
-                                     confirm=self._confirm, emit=self.emit, audio=self._audio_io())
+                                     confirm=self._confirm, emit=self.emit, audio=self._audio_io(),
+                                     motion=self.motion, skills=self.skills)
         self.voice = Voice(self.cfg, self.omni, self.media, emit=self.emit)
         self.agent = Agent(self.cfg, self.omni, self.brain, self.tools, self.world, self.memory,
                            self.transcript, voice=self.voice, emit=self.emit)
@@ -99,7 +105,10 @@ class Eve:
                 "body": {"base_url": self.cfg.get("omni_base_url"), "model": self.cfg.get("omni_model"),
                          "quant": Path(str(self.cfg.get("omni_model_path"))).name,
                          "mmproj": Path(str(self.cfg.get("omni_mmproj_path"))).name,
-                         "device": self.cfg.get("omni_device"), "caps": caps},
+                         "device": self.cfg.get("omni_device"), "caps": caps,
+                         "motion": self.motion.summary(),
+                         "body_model": str(self.cfg.get("avatar_body") or "")},
+                "skills": self.skills.summary(),
                 "brain": {"provider": self.cfg.get("brain_provider"),
                           "base_url": self.brain.base_url(), "model": self.cfg.get("brain_model")},
                 "voice": {"name": self.cfg.get("voice_name"), "lang": self.cfg.get("voice_lang"),
@@ -148,10 +157,12 @@ class Eve:
                           "ok": bool(self.brain.base_url() and self.cfg.get("brain_api_key")),
                           "key_set": bool(self.cfg.get("brain_api_key"))},
                 "audio": self.audio_status(),
+                "skills": self.skills.summary(),
                 "world": {"built": snapshot["built"], "asset": snapshot["level"].get("asset"),
                           "rev": snapshot["rev"], "objects": len(snapshot["objects"]),
                           "procibattle": procibattle_ok, "note": procibattle_note},
                 "body": {"clients": self.hub.count(),
+                         "motion": self.motion.summary(),
                          "avatar": bool((self.paths["uploads"] / "avatar.vrm").is_file()),
                          "speaking": self.voice.speaking},
                 "agent": {"turns": self.agent.turns, "history": len(self.agent.history),
@@ -223,6 +234,29 @@ class Eve:
             slot["png"] = None
         slot["event"].set()
         return True
+
+    def poll_brain(self) -> dict:
+        """Ask the endpoint what models and what context window it offers. Worth doing at boot: the
+        description of the room that goes into every prompt is sized from the answer, so until this
+        runs the agent stays on the cautious budget and a 128k model is told less than it could hold.
+        """
+        try:
+            models = self.brain.list_models(refresh=True)
+        except (brain_mod.BrainError, OSError, ValueError) as exc:
+            LOG.info("model discovery at boot failed: %s", exc)
+            return {"ok": False, "error": str(exc)}
+        chosen = str(self.cfg.get("brain_model") or "")
+        match = next((m for m in models if str(m.get("id")) == chosen), None)
+        advertised = match or (models[0] if models else None)
+        name = str((advertised or {}).get("id") or "")
+        context = int((advertised or {}).get("context") or 0)
+        # the configured name and the advertised one differ on local servers all the time, and that
+        # difference is the first thing worth knowing when the room description looks short
+        called = "" if not name or name == chosen else f" (it advertises itself as {name})"
+        LOG.info("brain offers %d model(s); %s%s has a %s token window, room description budget "
+                 "%d chars", len(models), chosen or name, called,
+                 context if context else "unknown", self.world.context_budget())
+        return {"ok": True, "models": len(models), "context": context}
 
     def build_world(self, **fields) -> dict:
         snapshot = self.world.build(**fields)

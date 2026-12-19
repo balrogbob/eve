@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import time
 
 from conftest import StubBridge, _surfaces
 from eve import media as M
 from eve.procibridge import pick_spawns, surfaces_from_parts
-from eve.world import World
+from eve.world import World, WorldError, _surface_digest, compass
 
 World.objects_for_test = lambda self, ref: next(
     (o for o in self.state["objects"] if o["id"] == str(ref)), None)
@@ -144,7 +145,43 @@ def test_op_errors_are_reported_not_raised(cfg):
                                {"op": "move", "id": world.objects()[0]["id"]}], actor="agent")
     assert applied[0]["error"].startswith("no object")
     assert applied[1]["error"].startswith("unknown op")
-    assert applied[2]["error"] == "move needs pos or to"
+    assert applied[2]["error"].startswith("move needs pos")
+
+
+def test_a_failed_op_leaves_the_world_alone(cfg):
+    """A rejected op must not climb the revision: a client that reconciles towards the rev it was
+    told would be chasing a change that never happened."""
+    world, _ = make_world(cfg)
+    world.build(prop_count=2)
+    rev = world.rev
+    events = []
+    world._listeners.append(lambda ops, actor: events.append(ops))
+    applied = world.apply_ops([{"op": "place", "id": world.objects()[0]["id"], "surface": "moon"}],
+                              actor="user")
+    assert applied[0]["error"].startswith("no surface")
+    assert world.rev == rev, "nothing changed, so nothing is numbered"
+    assert not events, "and nothing is published"
+
+
+def test_the_op_language_accepts_the_names_the_snapshot_uses(cfg):
+    """The snapshot calls it `on_surface`, the op calls it `surface`, and a small model - or the
+    inspector - reaches for whichever one it saw first. Accept both, and name the alternatives when
+    the guess misses."""
+    world, _ = make_world(cfg)
+    world.build(prop_count=1)
+    ident = world.objects()[0]["id"]
+    surface = world.snapshot()["surfaces"][0]["id"]
+
+    applied = world.apply_ops([{"op": "place", "id": ident, "on_surface": surface}])
+    assert "error" not in applied[0], applied[0]
+    assert world.find(ident)["on_surface"] == surface
+
+    applied = world.apply_ops([{"op": "move", "id": ident, "surface": surface, "yaw": 1.2}])
+    assert "error" not in applied[0], applied[0]
+    assert world.find(ident)["yaw"] == round(1.2, 3), "a yaw given with a move is not thrown away"
+
+    error = world.apply_ops([{"op": "place", "id": ident, "surface": "stool 99"}])[0]["error"]
+    assert surface in error, "the error should say what was available: " + error
 
 
 def test_light_avatar_camera_and_body_ops(cfg):
@@ -189,7 +226,7 @@ def test_face_and_walk_to(cfg):
     try:
         world.walk_to("nope")
     except Exception as exc:
-        assert "no object" in str(exc)
+        assert "nothing in the room answers to" in str(exc) and "world list" in str(exc), exc
     else:
         raise AssertionError("walking to a missing object must fail")
 
@@ -314,3 +351,171 @@ def test_snapshot_quality_comes_from_config(cfg):
     assert snapshot["quality"]["pixel_ratio_cap"] == 1.0
     assert snapshot["quality"]["shadows"] is False
     assert snapshot["quality"]["fps_cap"]  # untouched defaults survive a partial update
+
+
+def test_the_brain_sees_every_kind_of_surface(cfg):
+    """A flat list cut at eight entries hid thirteen stools, and the brain then reported, honestly,
+    that the room had no stools in it. The digest groups by kind so nothing falls off the end."""
+    world, _ = make_world(cfg)
+    world.build(prop_count=1)
+    world.state["surfaces"] = ([{"id": "long_table_1", "top_y": 0.92},
+                                {"id": "bar_counter_1", "top_y": 1.23}]
+                               + [{"id": f"round_table_{i}", "top_y": 1.03} for i in range(1, 5)]
+                               + [{"id": f"stool_{i}", "top_y": 0.55} for i in range(1, 14)])
+    digest = world.summary_text()
+    for kind in ("long_table_1", "bar_counter_1", "round_table", "stool"):
+        assert kind in digest, f"{kind} missing from the brain's view of the room:\n{digest}"
+    assert "stool x13" in digest and "0.55" in digest
+    surfaces_line = next(line for line in digest.splitlines() if line.startswith("surfaces:"))
+    assert len(surfaces_line) < 400, "grouping has to stay cheaper than the list it replaced"
+
+
+def test_grouped_surfaces_keep_heights_and_names():
+    digest = _surface_digest([{"id": "stool_1", "top_y": 0.55}, {"id": "stool_2", "top_y": 0.58},
+                              {"id": "crate_1", "top_y": 0.4}])
+    assert "stool x2 (stool_1, stool_2, tops 0.55-0.58m)" in digest
+    assert "crate_1 (top 0.40m)" in digest
+    assert _surface_digest([]) == "none"
+
+
+def test_the_room_description_scales_with_the_brains_context_window(cfg):
+    """We generated the room, so the whole layout is knowable. The only reason to withhold it is a
+    small window - and the endpoint tells us the window, so the description grows with it."""
+    world, _ = make_world(cfg)
+    world.build(prop_count=1)
+    world.state["surfaces"] = ([{"id": "bar_counter_1", "top_y": 1.23}]
+                               + [{"id": f"stool_{i}", "top_y": 0.55} for i in range(1, 14)])
+    cfg.set("brain_context", 4096, save=False)
+    assert world.context_budget() == 900
+    small = world.summary_text()
+    assert "stool x13" in small and "stool_13" not in small and "convention:" not in small
+    cfg.set("brain_context", 200000, save=False)
+    assert world.context_budget() == 9000
+    big = world.summary_text()
+    assert all(f"stool_{i}" in big for i in range(1, 14)), "a 200k model is told where they all are"
+    assert "convention:" in big and len(big) > len(small)
+
+
+def test_objects_are_described_from_where_she_is_standing(cfg):
+    """Bearings are relative to her facing, so they have to move when she turns. The anchor the brain
+    is told is: at yaw 0 you face +z and +x is to your right; the numbers must agree with that."""
+    world, _ = make_world(cfg)
+    world.build(prop_count=2)
+    cfg.set("brain_context", 200000, save=False)
+
+    def place(x, z, yaw_deg):
+        with world.lock:
+            world.state["avatar"]["x"] = 0.0
+            world.state["avatar"]["z"] = 0.0
+            world.state["avatar"]["yaw"] = math.radians(yaw_deg)
+            world.state["objects"][0]["pos"] = [x, 0.9, z]
+        return world.summary_text()
+
+    assert "1.00 m straight ahead" in place(0.0, 1.0, 0.0)
+    assert "1.00 m behind you" in place(0.0, -1.0, 0.0)
+    assert "1.00 m to your right" in place(1.0, 0.0, 0.0)
+    assert "1.00 m to your left" in place(-1.0, 0.0, 0.0)
+    assert "1.00 m straight ahead" in place(1.0, 0.0, 90.0)     # she turned toward it
+    assert "1.00 m to your left" in place(1.0, 0.0, 180.0)      # and it is now on her other side
+    assert "1.41 m ahead and to your right" in place(1.0, 1.0, 0.0)   # distance is the real one
+
+
+def test_the_budget_can_be_pinned_by_hand(cfg):
+    world, _ = make_world(cfg)
+    cfg.set("brain_context", 200000, save=False)
+    cfg.set("world_context_chars", 1200, save=False)
+    assert world.context_budget() == 1200, "an explicit setting outranks the advertised window"
+
+
+def test_bearings_are_said_the_way_a_person_would():
+    assert compass(0) == "straight ahead"
+    assert compass(90) == "to your right"
+    assert compass(180) == "behind you"
+    assert compass(270) == "to your left"
+    assert compass(-90) == "to your left"
+    assert compass(45) == "ahead and to your right"
+    assert compass(359) == "straight ahead"
+
+
+def test_a_generous_window_tells_her_where_the_surfaces_are(cfg):
+    """She counted thirteen stools and then refused to name the nearest one, because the grouped list
+    gave names and heights but no positions. With the window for it, the positions go in."""
+    world, _ = make_world(cfg)
+    world.build(prop_count=1)
+    with world.lock:
+        world.state["surfaces"] = [{"id": f"stool_{i}", "top_y": 0.49,
+                                    "rect": [[i * 0.5, 1.0], [i * 0.5 + 0.3, 1.3]]}
+                                   for i in range(1, 14)]
+    cfg.set("brain_context", 4096, save=False)
+    compact = next(line for line in world.summary_text().splitlines()
+                   if line.startswith("surfaces:"))
+    assert "stool x13 (stool_1, stool_2, stool_3, ..." in compact and "(0.65, 1.15)" not in compact
+
+    cfg.set("brain_context", 200000, save=False)
+    generous = next(line for line in world.summary_text().splitlines()
+                    if line.startswith("surfaces:"))
+    assert "stool_1 (0.65, 1.15)" in generous, generous
+    assert "stool_13 (6.65, 1.15)" in generous, "every one of them, located"
+    assert len(generous) < 2500, "still cheaper than a page of json"
+
+
+def test_surfaces_carry_the_distance_she_can_act_on(cfg):
+    """She named the right stool and mis-stated how far it was, because the list gave centres and she
+    had to do the subtraction. Now the arithmetic is done for her."""
+    world, _ = make_world(cfg)
+    world.build(prop_count=1)
+    with world.lock:
+        world.state["avatar"]["x"] = 0.0
+        world.state["avatar"]["z"] = 0.0
+        world.state["avatar"]["yaw"] = 0.0
+        world.state["surfaces"] = [{"id": "stool_1", "top_y": 0.49,
+                                    "rect": [[0.6, 0.6], [1.0, 1.0]]}]
+    cfg.set("brain_context", 200000, save=False)
+    line = next(l for l in world.summary_text().splitlines() if l.startswith("surfaces:"))
+    assert "stool_1 (0.80, 0.80) 1.13 m ahead and to your right" in line, line
+    cfg.set("brain_context", 4096, save=False)
+    short = next(l for l in world.summary_text().splitlines() if l.startswith("surfaces:"))
+    assert "1.13 m" not in short, "the compact form stays compact"
+
+
+def test_walk_to_accepts_the_names_the_world_list_gives_her(cfg):
+    """`stool_4` is a surface, not an object, and the list names it exactly like an object. Refusing
+    it wasted two of her seven steps and left her facing a stool from across the room."""
+    world, _ = make_world(cfg)
+    world.build(prop_count=2)
+    surface = next(s for s in world.snapshot()["surfaces"] if s["id"].startswith("table"))
+    info = world.walk_to(surface["id"])
+    assert info["id"] == surface["id"] and info["distance"] > 0
+    (x0, z0), (x1, z1) = surface["rect"]
+    centre_x, centre_z = (x0 + x1) / 2, (z0 + z1) / 2
+    apart = math.hypot(info["moved_to"][0] - centre_x, info["moved_to"][1] - centre_z)
+    assert apart >= max(abs(x1 - x0), abs(z1 - z0)) / 2, "beside the furniture, not inside it"
+
+    spot = world.walk_to("[1.20, 0.4, -1.60]")          # coordinates as a string, as she writes them
+    assert spot["label"] == "that spot"
+    assert math.hypot(spot["moved_to"][0] - 1.20, spot["moved_to"][1] + 1.60) < 1.0
+
+    try:
+        world.walk_to("elephant")
+    except WorldError as exc:
+        message = str(exc)
+        assert "world list" in message and surface["id"] in message, message
+    else:
+        raise AssertionError("an unknown name should say what was available")
+
+
+def test_she_stands_beside_a_tall_thing_not_behind_it(cfg):
+    """The old stop distance came from the tallest dimension, so a 1.2 m shovel kept her a metre and
+    a half away from a thing as wide as a pencil."""
+    world, _ = make_world(cfg)
+    world.build(prop_count=2)
+    with world.lock:
+        shovel = world.state["objects"][0]
+        shovel["id"] = "shovel_9"
+        shovel["label"] = "shovel"
+        shovel["size"] = [0.06, 1.20, 0.06]
+        shovel["pos"] = [2.0, 0.6, 0.0]
+        world.state["avatar"].update({"x": -3.0, "z": 0.0, "yaw": 0.0})
+    info = world.walk_to("shovel_9")
+    gap = abs(info["moved_to"][0] - 2.0)
+    assert 0.4 < gap < 1.0, f"stopped {gap:.2f} m from a 6 cm wide handle"

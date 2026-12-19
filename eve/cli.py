@@ -11,6 +11,7 @@ import argparse
 import json
 import httpx
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -106,6 +107,12 @@ def _status_report(eve: Eve) -> dict:
           f"procibattle={world.get('procibattle')}")
     print(f"web    {report['url']} (three={checks['vendor_three']} three-vrm="
           f"{checks['vendor_three_vrm']} avatar={checks['avatar']})")
+    motion = (status.get("body") or {}).get("motion") or {}
+    skills = status.get("skills") or {}
+    kinds = ", ".join(sorted((motion.get("categories") or {}).keys()))
+    print(f"motion {motion.get('clips', 0)} clip(s)"
+          + (f" in {kinds}" if kinds else " (no pack: run scripts\\fetch_vrm_pack.ps1)")
+          + f", {motion.get('bodies', 0)} body(ies) | skills {skills.get('skills', 0)}")
     print(f"cams   {', '.join(report.get('cameras') or []) or 'none'}")
     report["ok"] = all(checks.values()) or (omni["state"] == "up" and checks["web_root"])
     if omni["state"] == "up":
@@ -319,6 +326,21 @@ def cmd_world(args) -> int:
                   f"{len(snapshot['lights'])} lights, {len(snapshot['objects'])} props")
             print(f"glb: {eve.paths['world'] / 'current' / 'level.glb'}")
             return 0
+        if args.action == "describe":
+            eve.build_world(asset=args.asset, variant=args.variant, seed=args.seed,
+                            prop_count=args.props)
+            cfg = config_mod.load()
+            budget = eve.world.context_budget()
+            text = eve.world.summary_text()
+            tokens = int(cfg.get("brain_context") or 0)
+            print(f"what the brain is told about the room - {len(text)} of {budget} chars, "
+                  f"brain_context {tokens or 'unknown'}")
+            print()
+            print(text)
+            if len(text) >= budget:
+                print("\n(truncated. Raise world_context_chars, or let the model advertise a "
+                      "bigger window, and the rest of the room appears.)")
+            return 0
         if args.action == "spawn":
             result = eve.tools.call("spawn_object", {"asset": args.asset, "variant": args.variant,
                                                      "seed": args.seed or int(time.time()) % 9973})
@@ -343,6 +365,117 @@ def cmd_world(args) -> int:
             return 0
         print(f"unknown world command {args.action!r}", file=sys.stderr)
         return 2
+    finally:
+        eve.shutdown()
+
+
+def cmd_motion(args) -> int:
+    """What the body can do, and which bodies the clips were authored for."""
+    eve = Eve(world_build=False)
+    try:
+        pack = eve.motion
+        if args.action == "list":
+            for entry in sorted(pack.clips(), key=lambda c: (str(c.get("category") or ""),
+                                                             str(c.get("name") or ""))):
+                tools = ",".join(sorted(entry.get("tools") or {}))
+                print(f"{str(entry.get('category')):<9}{str(entry.get('name')):<30}"
+                      f"{int(entry.get('duration_ms') or 0):>7} ms "
+                      f"{'loop' if entry.get('loop') else '    '} "
+                      f"{int(entry.get('bytes') or 0) / 1024:>7.1f} KB"
+                      + (f"  {entry.get('file')}" if getattr(args, "verbose", False) else "")
+                      + (f"  <- {tools}" if tools else ""))
+            summary = pack.summary()
+            kinds = ", ".join(f"{k}:{v}" for k, v in sorted(summary["categories"].items()))
+            print(f"\n{summary['clips']} clips ({kinds}) in {summary['dir'] or '(absent)'}")
+            if summary.get("error"):
+                print(f"  error: {summary['error']}")
+            if not summary["clips"]:
+                print("  no pack: run scripts\\fetch_vrm_pack.ps1 - she still works, just without "
+                      "clips")
+            return 0
+        if args.action == "bodies":
+            for entry in pack.bodies():
+                print(f"{entry['name']:<44}{entry['url']:<40}{entry['bytes'] / 1e6:>6.1f} MB  "
+                      f"{'clips authored for this rig' if entry['tuned_for_motion'] else 'stock rig: '
+                                   'expect to dial the blend down'}")
+            print(f"\n{len(pack.bodies())} bodies; set one with `eve config set avatar_body <name>`")
+            return 0
+        clip = pack.clip_json(args.name)
+        if clip is None:
+            print(f"no clip {args.name!r}; `eve motion list` shows what exists")
+            return 1
+        author = clip.get("author") or {}
+        print(f"{clip['name']}: {clip['frames']} frames at {clip['fps']} fps = "
+              f"{clip['duration_ms']} ms, {len(clip['joints'])} joints, "
+              f"loop={clip['loop']}, root motion {clip['root_motion_m']} m")
+        print(f"  euler order {sorted({t['order'] for t in clip['tracks'].values()})}, "
+              f"units {clip.get('source_units')} ({clip.get('source_unit_m')} m each)")
+        print(f"  authored body: {author}")
+        canonical = (pack.manifest().get("bind") or {})
+        overrides = clip.get("bind_overrides") or {}
+        print(f"  bone frames: {len(canonical)} in the manifest, "
+              f"{len(overrides)} overridden by this clip")
+        for joint in (overrides or list(canonical)[:8]):
+            entry = overrides.get(joint) or canonical.get(joint)
+            if entry:
+                print(f"    {joint:<16} axis {str(entry.get('axis')):<24} "
+                      f"second {str(entry.get('second')):<24} {entry.get('second_from')}")
+        return 0
+    finally:
+        eve.shutdown()
+
+
+def cmd_skills(args) -> int:
+    """The folders of instructions the user installs, from the terminal."""
+    eve = Eve(world_build=False)
+    try:
+        skills = eve.skills
+        if args.action == "list":
+            for entry in skills.listing():
+                print(f"{entry['name']:<30}{entry.get('bytes', 0) / 1024:>7.1f} KB  "
+                      f"{entry.get('files', 0) - 1} extra  {entry.get('description', '')[:70]}")
+            print(f"\n{len(skills.listing())} skills in {skills.root}"
+                  + ("" if skills.listing() else
+                     " (drop a folder with a SKILL.md in there, or `eve skills add <path>`)"))
+            index = skills.index_prompt()
+            if index and getattr(args, "verbose", False):
+                print("\nwhat the brain is told about them:\n" + index)
+            return 0
+        if args.action == "add":
+            source = Path(args.path or "")
+            if not source.exists():
+                print(f"nothing at {source}")
+                return 1
+            try:
+                if source.suffix.lower() == ".zip":
+                    folder = skills.add_zip(source.read_bytes())
+                elif source.is_dir():
+                    files = {str(p.relative_to(source)).replace("\\", "/"): p.read_bytes()
+                             for p in sorted(source.rglob("*")) if p.is_file()}
+                    folder = skills.save_files(source.name, files)
+                else:
+                    folder = skills.save_files(source.stem, {"SKILL.md": source.read_bytes()})
+            except ValueError as exc:
+                print(f"refused: {exc}")
+                return 1
+            print(f"installed {folder.name} at {folder}"
+                  f"{'' if skills.loadable(folder.name) else ' (no SKILL.md, so it will not load)'}")
+            return 0
+        name = args.path or ""
+        if args.action == "show":
+            try:
+                found, body = skills.read(name)
+            except ValueError as exc:
+                print(exc)
+                return 1
+            print(body)
+            return 0
+        try:
+            print(f"removed {skills.delete(name)}")
+        except ValueError as exc:
+            print(exc)
+            return 1
+        return 0
     finally:
         eve.shutdown()
 
@@ -451,6 +584,9 @@ def cmd_gui(args) -> int:
         print(f"  voice    {'listening' if ears else 'off (add --voice)'}   "
               f"avatar {'loaded' if status['body']['avatar'] else 'none yet'}")
         print(f"\n  Ctrl-C to stop\n")
+        # find out how big this brain's window is; the description of the room is sized from it, and
+        # the answer is worth having before the first turn rather than after it
+        threading.Thread(target=eve.poll_brain, name="brain-discovery", daemon=True).start()
         if not args.no_browser:
             from . import browser as browser_mod
             choice = str(args.browser or eve.cfg.get("gui_browser") or "auto")
@@ -532,7 +668,8 @@ def build_parser() -> argparse.ArgumentParser:
     chat.set_defaults(func=cmd_chat)
 
     world = sub.add_parser("world", help="build or inspect the local world")
-    world.add_argument("action", choices=["build", "state", "kits", "spawn", "call"])
+    world.add_argument("action",
+                       choices=["build", "state", "describe", "kits", "spawn", "call"])
     world.add_argument("--asset")
     world.add_argument("--variant")
     world.add_argument("--seed", type=int)
@@ -541,6 +678,17 @@ def build_parser() -> argparse.ArgumentParser:
     world.add_argument("--name", help="tool name for `call`")
     world.add_argument("args_json", nargs="?", default="{}", help="tool arguments as JSON")
     world.set_defaults(func=cmd_world)
+
+    motion = sub.add_parser("motion", help="list the motion pack, its bodies, one clip's frames")
+    motion.add_argument("action", choices=["list", "bodies", "frames"])
+    motion.add_argument("--name", help="clip name for `frames`")
+    motion.set_defaults(func=cmd_motion)
+
+    skills = sub.add_parser("skills", help="list, install, show or remove skill folders")
+    skills.add_argument("action", choices=["list", "add", "show", "rm"])
+    skills.add_argument("path", nargs="?", default="",
+                        help="folder or .zip to install for `add`, or the skill name")
+    skills.set_defaults(func=cmd_skills)
 
     memory = sub.add_parser("memory", help="remember, recall, forget")
     memory.add_argument("action", choices=["list", "add", "del", "recall"])

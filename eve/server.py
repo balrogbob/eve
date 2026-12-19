@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from . import capture as _capture  # noqa: F401  (kept for symmetry with _doctor)
 from . import log, media as M, procibridge
+from . import skills as skills_mod
 from .agent import _load_persona
 from .brain import BrainError
 from .omni import OmniError
@@ -187,6 +188,36 @@ def make_handler(eve):
                     self.json_out(eve.status())
                 elif path == "/api/config":
                     self.json_out(eve.cfg.as_dict(redact=True))
+                elif path == "/api/motion":
+                    # the clip index in API shape, so a client does not have to know where on disk
+                    # the generated JSON lives
+                    self.json_out(eve.motion.manifest())
+                elif path.startswith("/api/motion/"):
+                    clip = eve.motion.clip_json(path.rsplit("/", 1)[-1].removesuffix(".json"))
+                    if clip is None:
+                        self.fail(404, "no such clip")
+                    else:
+                        self.json_out(clip)
+                elif path == "/api/bodies":
+                    # the pack bodies are on disk or they are not, and the picker should say which
+                    self.json_out({"bodies": eve.motion.bodies(),
+                                   "clips": len(eve.motion.clips()),
+                                   "authored_for": [b["name"] for b in eve.motion.bodies()
+                                                    if b.get("tuned_for_motion")]})
+                elif path == "/api/skills":
+                    self.json_out({"enabled": bool(eve.cfg.get("skills_enabled")),
+                                   "skills": eve.skills.listing(),
+                                   "index": eve.skills.index_prompt(),
+                                   "dir": str(eve.paths["skills"])})
+                elif path.startswith("/api/skill/"):
+                    try:
+                        # the browser percent-encodes, so `Ledger%20Watch` has to unquote to
+                        # `Ledger Watch` or a skill you can install is a skill you cannot address
+                        found, body = eve.skills.read(unquote(path.rsplit("/", 1)[-1]))
+                    except ValueError as exc:
+                        self.fail(404, exc)
+                    else:
+                        self.json_out({"name": found, "body": body})
                 elif path == "/api/providers":
                     self.json_out([{"id": k, "base_url": v} for k, v in
                                    _presets().items()])
@@ -250,6 +281,21 @@ def make_handler(eve):
                 self._take_body()
                 if path == "/api/config":
                     self._set_config()
+                elif path == "/api/skills/zip":
+                    params = {k: v[-1] for k, v in parse_qs(urlparse(self.path).query).items()}
+                    try:
+                        folder = eve.skills.add_zip(self.body_bytes(),
+                                                    params.get("name", ""))
+                    except ValueError as exc:
+                        self.fail(400, exc)
+                    else:
+                        eve.emit("note", {"kind": "hint",
+                                          "text": f"installed skill {folder.name}"})
+                        self.json_out({"ok": True, "name": folder.name,
+                                       "skills": eve.skills.listing()})
+                elif path == "/api/compact":
+                    body = self.body_json()
+                    self.json_out(eve.agent.compact(focus=str(body.get("focus") or "")))
                 elif path == "/api/config/key":
                     body = self.body_json()
                     eve.cfg.set("brain_api_key", str(body.get("key", "")))
@@ -326,7 +372,26 @@ def make_handler(eve):
             query = {k: v[-1] for k, v in parse_qs(urlparse(self.path).query).items()}
             try:
                 self._take_body()
-                if path == "/api/file":
+                if path == "/api/skill":
+                    data = self.body_bytes()
+                    try:
+                        # the skill folder namespace is ours, and a skill named "Crate Ledger" is a
+                        # perfectly ordinary thing to install: use eve.skills' rule here, not the
+                        # uploaded-file rule that forbids spaces. Two rules for one folder was the
+                        # bug: PUT refused a name that POST /api/skills/zip created happily.
+                        name = skills_mod.safe_name(query.get("name", ""))
+                        if not data:
+                            raise ValueError("empty upload")
+                        folder = eve.skills.save_files(
+                            name, {str(query.get("path") or "SKILL.md"): data},
+                            require_document=False)
+                    except ValueError as exc:
+                        self.fail(400, exc)
+                    else:
+                        self.json_out({"ok": True, "name": folder.name,
+                                       "loadable": eve.skills.loadable(folder.name),
+                                       "skills": eve.skills.listing()})
+                elif path == "/api/file":
                     # read the body before validating anything: a rejected upload that leaves bytes
                     # in the socket corrupts the next request on this keep-alive connection
                     data = self.body_bytes()
@@ -355,6 +420,14 @@ def make_handler(eve):
             if path.startswith("/api/memory/"):
                 ok = eve.memory.forget(path.rsplit("/", 1)[-1])
                 self.json_out({"ok": ok})
+            elif path.startswith("/api/skill/"):
+                try:
+                    removed = eve.skills.delete(unquote(path.rsplit("/", 1)[-1]))
+                except ValueError as exc:
+                    self.fail(404, exc)
+                else:
+                    eve.emit("note", {"kind": "hint", "text": f"removed skill {removed}"})
+                    self.json_out({"ok": True, "removed": removed})
             else:
                 self.fail(404, "no such endpoint")
 
@@ -632,6 +705,10 @@ def _doctor(eve) -> dict:
               "vendor_three_vrm": (eve.paths["web"] / "vendor" / "three-vrm" /
                                    "three-vrm.module.js").is_file(),
               "avatar": (eve.paths["uploads"] / "avatar.vrm").is_file(),
+              # optional extras: reported so a user can see what is installed, but a missing pack
+              # must not make `eve doctor` fail - the program runs fine without it
+              "motion_pack": bool((status.get("body") or {}).get("motion", {}).get("clips")),
+              "skills_installed": bool((status.get("skills") or {}).get("skills")),
               "world_built": status["world"]["built"]}
     return {"status": status, "checks": checks,
             "cameras": capture.list_cameras(), "url": f"http://{eve.cfg.get('gui_host')}:"

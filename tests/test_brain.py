@@ -276,3 +276,77 @@ def test_raising_the_timeout_replaces_the_client(cfg):
     back = brain.client()
     assert back.timeout.read == 300.0, "going back to 300 rebuilds for the right reason"
     assert brain.client() is back, "an unchanged signature keeps the pool"
+
+
+def test_the_advertised_context_window_is_remembered(cfg):
+    """The room description is sized from this, so the number has to be noticed when polled."""
+    cfg.set("brain_model", "gpt-x", save=False)
+    brain = make(cfg, [], [json_response({"data": [{"id": "gpt-x", "context_length": 131072},
+                                                   {"id": "other", "context_length": 8192}]})])
+    models = brain.list_models(refresh=True)
+    assert [m["id"] for m in models] == ["gpt-x", "other"]
+    assert int(cfg.get("brain_context")) == 131072, "the model in use, not the first one listed"
+
+
+def test_an_endpoint_that_will_not_say_leaves_the_size_alone(cfg):
+    brain = make(cfg, [], [json_response({"data": [{"id": "mystery"}]})])
+    brain.list_models(refresh=True)
+    assert int(cfg.get("brain_context") or 0) == 0, "no claim, no change: stay on the cautious budget"
+
+
+def test_the_output_budget_is_an_eighth_of_the_advertised_context(cfg):
+    """The endpoint says how big the window is; a seventh of it is prompt and history, an eighth is
+    the answer, and the other seven eighths of that answer are available to the thinking."""
+    cfg.set("brain_max_tokens", 0, save=False)
+    cfg.set("brain_reasoning_cap", 0, save=False)
+    cfg.set("brain_context", 524288, save=False)
+    assert Brain(cfg)._budgets() == (65536, 49152)
+    cfg.set("brain_context", 32768, save=False)
+    assert Brain(cfg)._budgets() == (4096, 3072)
+    cfg.set("brain_context", 0, save=False)
+    assert Brain(cfg)._budgets()[0] == 8196, "an endpoint that will not say still gets a floor"
+
+
+def test_both_budgets_can_be_set_by_hand(cfg):
+    cfg.set("brain_context", 524288, save=False)
+    cfg.set("brain_max_tokens", 24000, save=False)
+    cfg.set("brain_reasoning_cap", 6000, save=False)
+    assert Brain(cfg)._budgets() == (24000, 6000)
+    cfg.set("brain_reasoning_cap", 90000, save=False)
+    assert Brain(cfg)._budgets() == (24000, 24000), "thinking can never outgrow the answer budget"
+
+
+def test_the_thinking_budget_is_told_to_the_endpoint(cfg):
+    cfg.set("brain_context", 131072, save=False)
+    cfg.set("brain_max_tokens", 0, save=False)
+    cfg.set("brain_reasoning_cap", 0, save=False)
+    seen = []
+    brain = make(cfg, seen, [httpx.Response(200, content=sse([delta("ok", finish="stop")]))])
+    brain.think([{"role": "user", "content": "hi"}])
+    _, payload = seen[0]
+    assert payload["max_tokens"] == 16384
+    assert payload["reasoning"] == {"budget_tokens": 12288}
+    assert payload["thinking_budget"] == 12288, "servers disagree on the spelling, so say both"
+
+
+def test_an_answer_truncated_by_its_own_thinking_is_retried_once(cfg):
+    """600 tokens of reasoning and no answer at all used to end the turn in silence."""
+    seen = []
+    brain = make(cfg, seen, [
+        httpx.Response(200, content=sse([delta(finish="length")])),
+        httpx.Response(200, content=sse([delta("Thirteen stools.", finish="stop")]))])
+    reply = brain.think([{"role": "user", "content": "how many stools are here?"}])
+    assert reply.text == "Thirteen stools.", seen
+    assert len(seen) == 2, "one retry, not a loop"
+    first, second = seen[0][1], seen[1][1]
+    assert second["max_tokens"] > first["max_tokens"]
+    assert "cut off" in second["messages"][-1]["content"]
+
+
+def test_a_hand_set_context_survives_a_models_poll(cfg):
+    cfg.set("brain_context", 131072, save=False)
+    brain = make(cfg, [], [json_response({"data": [{"id": "stub-model",
+                                                    "context_length": 8192}]})])
+    brain.list_models(refresh=True)
+    assert int(cfg.get("brain_context")) == 131072, "detection must not overwrite what was typed in"
+    assert int(cfg.get("brain_context_detected")) == 8192, "and the claim is still on record"

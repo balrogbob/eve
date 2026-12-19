@@ -117,7 +117,11 @@ export function createMock({ onActivity, onPatchEcho } = {}) {
     audio: { backend: "native", built: true, mic: [{ id: "mock-mic", name: "Mock microphone" }],
              output: [{ id: "mock-out", name: "Mock speakers" }], loopback: [] },
     world: { built: true, asset: "interior/room", rev: snapshot.rev, objects: snapshot.objects.length },
-    body: { clients: mockClients, avatar: avatarStored },
+    skills: { enabled: config.skills_enabled, skills: mockSkills.size, dir: "./data/skills",
+              names: [...mockSkills.keys()] },
+    body: { clients: mockClients, avatar: avatarStored,
+            motion: { available: true, clips: 36, bodies: 7, error: "",
+                      categories: { idle: 3, move: 4, action: 20, posture: 3, emotion: 6 } } },
     gpu: { name: "Mock GPU", vram_used_mb: 5120, vram_total_mb: 24576 },
   });
 
@@ -170,6 +174,12 @@ export function createMock({ onActivity, onPatchEcho } = {}) {
     world_props: "items/tool,items/consumable,items/gear,items/resource",
     world_prop_count: 8,
     world_encounters: false,
+    skills_enabled: true,
+    skills_in_prompt: true,
+    avatar_motion: true,
+    motion_idle: "neutral_idle",
+    motion_blend: 0.0,
+    avatar_body: "",
     quality: Object.assign({}, QUALITY_DEFAULTS),
     _presets: { quality: { low: 1, medium: 1, high: 1, ultra: 1 } },
     _restart_keys: ["omni_port"],
@@ -188,6 +198,33 @@ export function createMock({ onActivity, onPatchEcho } = {}) {
     }, ms);
     timers.push(t);
     return t;
+  }
+
+  // skills, in memory: folder -> Map(relative path -> text)
+  const mockSkills = new Map();
+  const DOC_NAMES = ["SKILL.md", "skill.md", "Skill.md", "skills.md", "README.md", "readme.md"];
+
+  function skillListing() {
+    const out = [];
+    for (const [name, files] of mockSkills) {
+      const doc = DOC_NAMES.find((d) => files.has(d));
+      if (!doc) { continue; }
+      const text = files.get(doc);
+      out.push({
+        name,
+        title: name,
+        description: String(text).replace(/^---[\s\S]*?---/, "").replace(/[#*>`|-]/g, " ")
+          .replace(/\s+/g, " ").trim().slice(0, 160) || "no description",
+        document: doc,
+        url: `/api/skill/${name}`,
+        bytes: text.length,
+        files: files.size,
+        extras: [...files.keys()].filter((p) => p !== doc).slice(0, 24),
+        updated: Date.now() / 1000,
+        use_when: "",
+      });
+    }
+    return out;
   }
 
   // ---------------------------------------------------------------- fake api
@@ -232,6 +269,41 @@ export function createMock({ onActivity, onPatchEcho } = {}) {
       return ok(config);
     },
     restartOmni: async () => { log("POST /api/omni/restart"); return ok(health()); },
+    skills: async () => ok({ enabled: config.skills_enabled, skills: skillListing(),
+                             index: skillListing().map((e) => `- ${e.name}`).join("\n"),
+                             dir: "./data/skills" }),
+    skill: async (name) => {
+      const files = mockSkills.get(String(name));
+      const doc = files && DOC_NAMES.find((d) => files.has(d));
+      if (!doc) { return bad(`no skill named ${name}`, 404); }
+      return ok({ name: String(name), body: files.get(doc) });
+    },
+    putSkill: async (name, path, bytes) => {
+      const folder = String(name || "").trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$/.test(folder)) { return bad(`unusable skill name ${name}`, 400); }
+      if (!bytes || !bytes.byteLength) { return bad("empty upload", 400); }
+      if (bytes.byteLength > 512000) { return bad("file is over 512 KB", 400); }
+      const files = mockSkills.get(folder) || new Map();
+      files.set(String(path || "SKILL.md"), new TextDecoder().decode(bytes));
+      mockSkills.set(folder, files);
+      log(`PUT /api/skill ${folder}/${path} (${bytes.byteLength} bytes)`);
+      return ok({ ok: true, name: folder, loadable: DOC_NAMES.some((d) => files.has(d)), skills: skillListing() });
+    },
+    zipSkill: async (bytes, name) => {
+      // the mock cannot unzip: the folder is recorded with one document so the drawer flow still runs
+      const folder = String(name || "zipped-skill").trim() || "zipped-skill";
+      if (!bytes || !bytes.byteLength) { return bad("the zip is empty", 400); }
+      mockSkills.set(folder, new Map([["SKILL.md",
+        `# ${folder}\n\ninstalled from a zip in mock mode; the real server unpacks every file`]]));
+      log(`POST /api/skills/zip ${folder} (${(bytes.byteLength / 1024).toFixed(0)} KB)`);
+      return ok({ ok: true, name: folder, skills: skillListing() });
+    },
+    deleteSkill: async (name) => {
+      if (!mockSkills.delete(String(name))) { return bad(`no skill named ${name}`, 404); }
+      log(`DELETE /api/skill/${name}`);
+      return ok({ ok: true, removed: String(name) });
+    },
+    bodies: async () => bad("the mock server has no /api/bodies", 404),
     stopOmni: async () => { log("POST /api/omni/stop"); return ok(health()); },
     chat: async (text, source, auto_speak) => {
       const turn_id = rid("t");
@@ -370,6 +442,8 @@ export function createMock({ onActivity, onPatchEcho } = {}) {
     if (withLipSync) {
       later(400, () => emit("expression", { name: "happy", weight: 0.75, hold_ms: 2600 }));
       later(1100, () => emit("gesture", { name: "wave", ms: 2200, loop: false }));
+      later(3300, () => emit("motion", { name: "action_greeting", source: "mock", weight: 1 }));
+      later(9000, () => emit("motion", { name: "action_pickingup", source: "mock" }));
       later(2400, () => emit("head_look", { target: "mug_1" }));
       later(3600, () => emit("expression", { name: "surprised", weight: 0.6, hold_ms: 1400 }));
       later(4600, () => emit("head_look", { target: "camera" }));
@@ -419,6 +493,7 @@ export function createMock({ onActivity, onPatchEcho } = {}) {
     later(12100, () => emit("world_patch", { rev: snapshot.rev + 5, ops: [{ op: "avatar", x: 0.9, y: 0, z: -0.4, yaw: -1.4 }] }));
     later(13000, () => emit("expression", { name: "sad", weight: 0.8, hold_ms: 2200 }));
     later(13600, () => emit("gesture", { name: "dance", ms: 2600, loop: false }));
+    later(14200, () => emit("motion", { name: "dance_dab", source: "mock" }));
     later(15000, () => emit("speech_start", { turn_id: "replay-demo", rate: TTS_RATE, voice: "female", lang: "en", text: "a replayed line" }));
 
     // keep the body alive afterwards: a new sentence and gesture every 18 s

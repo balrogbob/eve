@@ -30,6 +30,14 @@ function el(tag, attrs = {}, kids) {
 
 export function createControls(ctx) {
   const { api, ui, engine, avatar, world, level, mic } = ctx;
+  // motion is optional: without it the drawer still builds, it just has nothing to fill
+  const motion = ctx.motion || {
+    enabled: false, reason: "no motion module", bodies: [], clips: [], weight: 0, idleClips: [],
+    categories: new Map(), postureClips: new Map(), body: null,
+    describe: () => "motion unavailable", setWeight: () => 0, play: () => false, stop: () => false,
+    startIdle: () => false, setPosture: () => null, setBody: () => null, clipMeta: () => null,
+    hasClip: () => false, clipNames: () => [],
+  };
   const onQualityChange = ctx.onQualityChange || (() => {});
   const onConfigSaved = ctx.onConfigSaved || (() => {});
   const body = ui.dom.drawerBody;
@@ -37,6 +45,12 @@ export function createControls(ctx) {
   const controls = {};
   let assetSelect = null;      // level-capable asset ids, filled from GET /api/assets/kits
   let variantSelect = null;    // legal variants of the selected asset
+  let motionClip = null;       // the clip dropdown, grouped by category
+  let motionIdle = null;       // which idle loop is the base layer
+  let motionPosture = null;    // sit / kneel / lie
+  let motionBodySel = null;    // the rigs in web/animations/bodies.json
+  let motionBlend = null;      // the one global blend weight the mixer reads
+  let motionStatus = null;
   const state = {
     config: {},
     kits: null,
@@ -181,6 +195,11 @@ export function createControls(ctx) {
       modelRow,
       add("manual id", "brain_model_manual", modelManual),
       add("max msgs", "brain_max_msgs", input("number", "brain_max_msgs", { min: "2", max: "200" }, "int")),
+      add("context", "brain_context", input("number", "brain_context", { min: "0", step: "1024" }, "int")),
+      add("output tokens", "brain_max_tokens",
+        input("number", "brain_max_tokens", { min: "0", step: "512" }, "int")),
+      add("thinking cap", "brain_reasoning_cap",
+        input("number", "brain_reasoning_cap", { min: "0", step: "512" }, "int")),
       add("temperature", "brain_temperature",
         input("range", "brain_temperature", { min: "0", max: "2", step: "0.05" }, "float")),
     ]);
@@ -270,6 +289,140 @@ export function createControls(ctx) {
       el("div", { class: "f wide" }, [avatarInfo]),
     ]);
 
+    // ---- motion: the converted clip pack in web/animations/, layered on the rig.
+    // avatar_motion, motion_idle, motion_blend and avatar_body are config keys that save through
+    // the normal Apply path; the clip dropdown, posture picker and Play/Stop are live only.
+    motionClip = el("select", { id: "motion-clip" });
+    motionIdle = select("motion_idle", []);
+    motionPosture = el("select", { id: "motion-posture" });
+    motionBodySel = select("avatar_body", []);
+    motionBlend = input("range", "motion_blend", { min: "0", max: "1", step: "0.05" }, "float");
+    const blendOut = el("span", { class: "val", text: "auto" });
+    const playBtn = el("button", { class: "mini", type: "button", text: "play" });
+    const stopBtn = el("button", { class: "mini", type: "button", text: "stop" });
+    motionStatus = el("div", { class: "hint", id: "motion-status", text: "motion: not loaded" });
+    motionBlend.addEventListener("input", () => {
+      const setting = Number(motionBlend.value);
+      const w = motion.setBlend(setting);
+      // 0 is not "off", it is "decide per rig", so say what is actually in force
+      blendOut.textContent = setting > 0 ? w.toFixed(2) : `auto ${w.toFixed(2)}`;
+      if (motionStatus) { motionStatus.textContent = motion.describe(); }
+    });
+    playBtn.addEventListener("click", () => {
+      const name = String(motionClip.value || "");
+      if (!name) { return; }
+      const meta = motion.clipMeta(name) || {};
+      const ok = motion.play(name, { weight: motion.weight, restart: true });
+      ui.activity(`drawer motion ${name}${ok ? "" : " (not in the pack)"}`, ok ? "body" : "warn");
+      if (meta.expression) { avatar.setExpression(meta.expression, 1, Math.min(4000, meta.duration_ms || 1200)); }
+      window.setTimeout(() => { if (motionStatus) { motionStatus.textContent = motion.describe(); } }, 700);
+    });
+    stopBtn.addEventListener("click", () => {
+      motion.stop();
+      ui.activity("motion: one-shot layers faded out", "body");
+      if (motionStatus) { motionStatus.textContent = motion.describe(); }
+    });
+    motionIdle.addEventListener("change", () => {
+      const clip = String(motionIdle.value || "");
+      motion.setIdle(clip);
+      ui.activity(clip ? `motion base clip ${clip}` : "motion base clip cleared", "body");
+      if (motionStatus) { motionStatus.textContent = motion.describe(); }
+    });
+    motionPosture.addEventListener("change", () => {
+      const want = String(motionPosture.value || "");
+      motion.setPosture(want || null);
+      ui.activity(want ? `motion posture ${want} (${motion.postureClips.get(want) || "no clip"})`
+                       : "motion posture cleared", "body");
+      if (motionStatus) { motionStatus.textContent = motion.describe(); }
+    });
+    motionBodySel.addEventListener("change", () => controls.chooseBody(String(motionBodySel.value || "")));
+    group("motion", [
+      check("avatar_motion", "let her body play the motion pack clips"),
+      el("div", { class: "f" }, [el("label", { text: "clip" }),
+        el("div", { class: "pair" }, [motionClip, playBtn, stopBtn])]),
+      el("div", { class: "f" }, [el("label", { text: "blend" }),
+        el("div", { class: "pair" }, [motionBlend, blendOut])],
+        "0 = automatic: full strength on a pack rig, less on a stock VRM"),
+      el("div", { class: "f" }, [el("label", { text: "idle clip" }), motionIdle],
+        "what plays while she stands still; empty means no base clip"),
+      el("div", { class: "f" }, [el("label", { text: "posture now" }), motionPosture]),
+      el("div", { class: "f" }, [el("label", { text: "body" }), motionBodySel],
+        "saved as avatar_body so the next launch wears the same rig"),
+      el("div", { class: "f wide" }, [motionStatus]),
+    ]);
+    // input() and select() alone do not join `fields` (only add(), check() and the explicit sets
+    // below do), so these three dynamic controls would never sync from config or be collected
+    fields.set("motion_idle", { node: motionIdle, label: "idle clip", row: null });
+    fields.set("motion_blend", { node: motionBlend, label: "blend", row: null });
+    fields.set("avatar_body", { node: motionBodySel, label: "body", row: null });
+
+    // ---- skills: folders of markdown under data/skills that Eve reads on demand
+    const skillsDirLine = el("div", { class: "hint", id: "skills-dir", text: "skills dir unknown" });
+    const skillList = el("div", { class: "kitlist wide", id: "skill-list" });
+    const skillProgress = el("div", { class: "hint", id: "skill-progress", text: "no upload in progress" });
+    const skillPreview = el("pre", { class: "preview", id: "skill-preview", text: "nothing previewed" });
+    const folderInput = el("input", { type: "file", id: "skill-folder", multiple: "" });
+    folderInput.setAttribute("webkitdirectory", "");
+    folderInput.setAttribute("directory", "");
+    const zipInput = el("input", { type: "file", id: "skill-zip", accept: ".zip,application/zip" });
+    const rescanBtn = el("button", { class: "mini", type: "button", text: "rescan" });
+    rescanBtn.addEventListener("click", () => controls.refreshSkills(true));
+    folderInput.addEventListener("change", () => controls.uploadFiles(folderInput.files));
+    zipInput.addEventListener("change", () => controls.uploadZip(zipInput.files && zipInput.files[0]));
+    // two ways in that do not need a file dialog, and that run the same upload code: type the
+    // document (a folder of files, one PUT each) or point at a zip this host already serves
+    const quickName = el("input", { type: "text", id: "skill-name", placeholder: "folder name" });
+    const quickDoc = el("textarea", { id: "skill-doc", rows: "5", placeholder: "---\nname: my skill\ndescription: what it is for\n---\n\nthe body Eve reads" });
+    const quickExtraPath = el("input", { type: "text", id: "skill-extra-path", placeholder: "guides/guide.md" });
+    const quickExtraBody = el("textarea", { id: "skill-extra-body", rows: "2", placeholder: "an optional second file" });
+    const quickBtn = el("button", { class: "mini wide", type: "button", text: "install as files" });
+    const zipUrlInput = el("input", { type: "text", id: "skill-zip-url", placeholder: "./samples/skill.zip" });
+    const zipUrlBtn = el("button", { class: "mini", type: "button", text: "install from url" });
+    quickBtn.addEventListener("click", () => {
+      const folder = String(quickName.value || "").trim() || "typed-skill";
+      const files = [fileLike(`${folder}/._DS_Store`, "._DS_Store", "mac junk that must be skipped"),
+                     fileLike(`${folder}/SKILL.md`, "SKILL.md", quickDoc.value)];
+      const extraPath = String(quickExtraPath.value || "").trim();
+      if (extraPath && quickExtraBody.value) { files.push(fileLike(`${folder}/${extraPath}`, extraPath, quickExtraBody.value)); }
+      controls.uploadFiles(files);
+    });
+    zipUrlBtn.addEventListener("click", async () => {
+      const url = String(zipUrlInput.value || "").trim();
+      if (!url) { ui.toast("name a zip this host serves first", "warn", 3500); return; }
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) { throw new Error(`http ${resp.status}`); }
+        const bytes = await resp.arrayBuffer();
+        await controls.uploadZip({ name: url.split("/").pop(), arrayBuffer: async () => bytes });
+      } catch (e) {
+        ui.activity(`could not fetch ${url}: ${e.message}`, "warn");
+        ui.toast(`could not fetch the zip: ${e.message}`, "error", 6000);
+      }
+    });
+    group("skills", [
+      check("skills_enabled", "let Eve load skill folders from data/skills"),
+      check("skills_in_prompt", "list the installed skills, one line each, in every prompt"),
+      el("div", { class: "f" }, [el("label", { text: "install a folder" }), folderInput],
+        "every file is uploaded; a skill needs SKILL.md or a README before it is loadable"),
+      el("div", { class: "f" }, [el("label", { text: "install a zip" }), zipInput],
+        "one request; a zip that wraps everything in one folder takes that folder's name"),
+      el("div", { class: "f" }, [el("label", { text: "type it instead" }), quickName]),
+      el("div", { class: "f" }, [el("label", { text: "SKILL.md" }), quickDoc]),
+      el("div", { class: "f" }, [el("label", { text: "extra file" }), quickExtraPath]),
+      el("div", { class: "f" }, [el("label", { text: "its text" }), quickExtraBody]),
+      el("div", { class: "f wide" }, [quickBtn],
+        "same code as a folder upload; a ._junk entry is included so you can watch it get skipped"),
+      el("div", { class: "f" }, [el("label", { text: "zip url" }),
+        el("div", { class: "pair" }, [zipUrlInput, zipUrlBtn])],
+        "fetches the bytes and posts them as one zip, no file dialog needed"),
+      el("div", { class: "f wide" }, [el("label", { text: "installed" }),
+        el("div", { class: "pair" }, [rescanBtn, skillsDirLine])]),
+      el("div", { class: "f wide" }, [skillList]),
+      el("div", { class: "f wide" }, [skillProgress]),
+      el("div", { class: "f wide" }, [el("label", { text: "document" }), skillPreview]),
+    ]);
+    controls.skillDom = { list: skillList, progress: skillProgress, preview: skillPreview, dir: skillsDirLine };
+
     // ---- world
     assetSelect = select("world_asset", []);
     variantSelect = select("world_variant", []);
@@ -335,6 +488,28 @@ export function createControls(ctx) {
       node.addEventListener("change", mark);
       node.addEventListener("input", mark);
     }
+    // the drawer footer ships in index.html and had no handler at all: Apply never posted, so every
+    // change that was not a quality autosave or an explicit upload only ever lived in this tab
+    const btnApply = document.getElementById("btn-apply");
+    if (btnApply) {
+      btnApply.addEventListener("click", () => {
+        const patch = controls.collect();
+        ui.activity(`POST /api config with ${Object.keys(patch).sort().join(", ")}`, "info");
+        controls.save(patch);
+      });
+    }
+    const btnRestart = document.getElementById("btn-restart-omni");
+    if (btnRestart) {
+      btnRestart.addEventListener("click", async () => {
+        btnRestart.disabled = true;
+        ui.activity("POST /api/omni/restart ...", "info");
+        const res = await api.restartOmni();
+        btnRestart.disabled = false;
+        ui.activity(res.ok ? "omni restarted" : `omni restart failed: ${res.error}`, res.ok ? "info" : "warn");
+        ui.toast(res.ok ? "omni restarted" : `restart failed: ${res.error}`, res.ok ? "hint" : "error", 5000);
+        if (res.ok && res.data) { ui.setHealth(res.data); }
+      });
+    }
     return controls;
   }
 
@@ -395,7 +570,8 @@ export function createControls(ctx) {
       if (!key || key.startsWith("brain_model_manual")) { continue; }
       const value = getValue(key);
       if (value === undefined || value === "") {
-        if (["omni_base_url", "brain_base_url", "mic_device", "output_device"].includes(key)) { patch[key] = ""; }
+        if (["omni_base_url", "brain_base_url", "mic_device", "output_device",
+             "avatar_body", "motion_idle"].includes(key)) { patch[key] = ""; }
         continue;
       }
       patch[key] = value;
@@ -412,8 +588,14 @@ export function createControls(ctx) {
     const res = await api.postConfig(patch);
     if (!res.ok) {
       if (!opts.quiet) { ui.toast(`config not saved: ${res.error}`, "error", 6000); }
-      return res;
     }
+    if (location.search.includes("debug=1")) {
+      // the answer is the interesting part: which keys the server actually took
+      document.title = res.ok
+        ? `POST /api/config ok: changed=[${(res.data && res.data.changed || []).join(",")}]`
+        : `POST /api/config FAILED ${res.status || "?"}: ${res.error}`;
+    }
+    if (!res.ok) { return res; }
     state.dirty.clear();
     if (res.data && res.data.restart_needed) {
       ui.toast("omni settings changed: press Restart omni to apply", "warn", 8000);
@@ -798,8 +980,324 @@ export function createControls(ctx) {
     return res;
   };
 
+  // ---------------------------------------------------------------- motion drawer
+  function fillMotionClips() {
+    if (!motionClip) { return; }
+    motionClip.textContent = "";
+    const cats = [...(motion.categories || new Map())].sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+    for (const [cat, clips] of cats) {
+      const optgroup = el("optgroup", { label: cat });
+      for (const clip of clips) {
+        const seconds = ((Number(clip.duration_ms) || 0) / 1000).toFixed(1);
+        const option = el("option", { value: String(clip.name), text: `${clip.name}  ${seconds}s${clip.loop ? " loop" : ""}` });
+        const bits = [`${clip.joints || "?"} joints`, `root motion ${clip.root_motion_m ?? 0} m`];
+        if (clip.speed) { bits.push(`${clip.speed} m/s`); }
+        if (clip.posture) { bits.push(`posture ${clip.posture}`); }
+        if (clip.tools && Object.keys(clip.tools).length) { bits.push(`tools ${Object.keys(clip.tools).join(", ")}`); }
+        option.title = `${cat}: ${bits.join(" | ")}`;
+        optgroup.appendChild(option);
+      }
+      motionClip.appendChild(optgroup);
+    }
+    if (!motionClip.options.length) {
+      motionClip.appendChild(el("option", { value: "", text: "(no animation pack)" }));
+    }
+    if (motionIdle) {
+      motionIdle.textContent = "";
+      motionIdle.appendChild(el("option", { value: "", text: "(no base clip)" }));
+      const idles = motion.idleClips || [];
+      for (const name of idles) {
+        motionIdle.appendChild(el("option", { value: name, text: `${name}  (idle)` }));
+      }
+      for (const [posture, name] of motion.postureClips || []) {
+        motionIdle.appendChild(el("option", { value: name, text: `${name}  (posture: ${posture})` }));
+      }
+      const wantIdle = state.config.motion_idle !== undefined ? String(state.config.motion_idle) : String(motion.idle || "");
+      if ([...motionIdle.options].some((o) => o.value === wantIdle)) { motionIdle.value = wantIdle; }
+      motionIdle.title = `${idles.length} idle loops and ${(motion.postureClips || new Map()).size} posture loops; ` +
+        "empty means she stands on procedural animation alone";
+    }
+    if (motionPosture) {
+      motionPosture.textContent = "";
+      motionPosture.appendChild(el("option", { value: "", text: "standing" }));
+      for (const [name, clip] of motion.postureClips || []) {
+        motionPosture.appendChild(el("option", { value: name, text: `${name} (${clip})` }));
+      }
+      motionPosture.value = motion.posture || "";
+    }
+    controls.syncMotionWeight(motion.weight);
+    if (motionStatus) { motionStatus.textContent = motion.describe(); }
+  }
+
+  // the slider holds the config value (0 = automatic); the read-out says what that means here
+  controls.syncMotionWeight = function syncMotionWeight(w) {
+    if (!motionBlend) { return; }
+    const setting = Number(motion.blendSetting !== undefined ? motion.blendSetting : (Number(w) || 0));
+    motionBlend.value = String(Math.max(0, Math.min(1, setting)));
+    const out = motionBlend.parentElement && motionBlend.parentElement.querySelector(".val");
+    if (out) {
+      out.textContent = setting > 0 ? (Number(w) || 0).toFixed(2) : `auto ${(Number(w) || 0).toFixed(2)}`;
+    }
+  };
+
+  controls.motionReport = function motionReport() {
+    if (motionStatus) { motionStatus.textContent = motion.describe(); }
+    return motion.state ? motion.state() : {};
+  };
+
+  // called once the manifest has arrived: until then the dropdowns have nothing to offer
+  controls.refreshMotion = function refreshMotion() {
+    fillMotionClips();
+    controls.refreshBodies();
+    return motion.clips.length;
+  };
+
+  controls.refreshBodies = function refreshBodies() {
+    if (!motionBodySel) { return []; }
+    const current = state.config.avatar_body !== undefined ? String(state.config.avatar_body)
+      : (motion.body ? motion.body.name : "");
+    const tuned = (motion.bodies || []).filter((b) => b.tuned_for_motion).length;
+    motionBodySel.textContent = "";
+    motionBodySel.appendChild(el("option", { value: "", text: "(uploaded avatar at /api/avatar)" }));
+    for (const b of motion.bodies || []) {
+      const option = el("option", {
+        value: b.name,
+        text: `${b.name}${b.tuned_for_motion ? "  - authored for the clips" : "  - stock VRM, dial the blend down"}`,
+      });
+      option.title = `${b.url} | ${((Number(b.bytes) || 0) / 1048576).toFixed(1)} MB | ` +
+        `${b.tuned_for_motion ? "the clips were converted against this skeleton, so they land as authored"
+                              : "a stock rig: same bone axes, different bind, so the blend is the safety"}; ` +
+        `clip values are absolute in the source bind`;
+      motionBodySel.appendChild(option);
+    }
+    if ([...motionBodySel.options].some((o) => o.value === current)) { motionBodySel.value = current; }
+    motionBodySel.title = `${(motion.bodies || []).length} bodies from /animations/bodies.json ` +
+      `(${tuned} of them authored for the clip pack)`;
+    return motion.bodies;
+  };
+
+  // empty name means "go back to whatever the user uploaded at /api/avatar"
+  controls.chooseBody = async function chooseBody(name) {
+    const wanted = String(name || "");
+    const record = wanted ? (motion.bodies || []).find((b) => b.name === wanted) : null;
+    if (wanted && !record) { ui.activity(`no body named "${wanted}"`, "warn"); return null; }
+    motion.setBody(record);
+    if (motionBodySel && motionBodySel.value !== wanted) { motionBodySel.value = wanted; }
+    state.config.avatar_body = wanted;
+    try { localStorage.setItem("eve.motion.body", wanted); } catch (e) { /* private mode */ }
+    const saved = await api.postConfig({ avatar_body: wanted });
+    if (!saved.ok) {
+      ui.activity(`POST /api/config avatar_body="${wanted}" refused (${saved.error}): kept locally for now`, "info");
+    }
+    if (record) {
+      ui.toast(`loading ${record.name} (${((Number(record.bytes) || 0) / 1048576).toFixed(1)} MB)`, "hint", 4000);
+      await avatar.loadUrl(record.url, record.name);
+    } else {
+      ui.toast("loading the uploaded avatar", "hint", 3000);
+      await avatar.loadUrl(api.avatarUrl());
+    }
+    fillMotionClips();
+    controls.refreshBodies();
+    ui.activity(`motion after body change: ${motion.describe()}`, "body");
+    return record;
+  };
+
+  // ---------------------------------------------------------------- skills drawer
+  function skillRow(entry) {
+    const extras = Array.isArray(entry.extras) ? entry.extras : [];
+    const head = el("div", { class: "kit-head" }, [
+      el("span", { class: "kit-name", text: entry.title || entry.name }),
+      el("span", { class: "kit-tag", text: `${entry.files || 0} file(s)` }),
+      el("span", { class: "kit-tag", text: `${((Number(entry.bytes) || 0) / 1024).toFixed(1)} KB` }),
+    ]);
+    const desc = el("div", { class: "kit-desc", text: entry.description || "no description" });
+    if (entry.use_when) { desc.title = `use when: ${entry.use_when}`; }
+    const actions = el("div", { class: "pair" });
+    const previewBtn = el("button", { class: "mini", type: "button", text: "read" });
+    previewBtn.addEventListener("click", () => controls.previewSkill(entry.name));
+    let armed = false;
+    const delBtn = el("button", { class: "mini danger", type: "button", text: "delete" });
+    delBtn.addEventListener("click", () => {
+      if (!armed) { armed = true; delBtn.textContent = "sure?"; return; }
+      controls.deleteSkill(entry.name);
+    });
+    actions.appendChild(previewBtn);
+    actions.appendChild(delBtn);
+    const files = el("details", {}, [
+      el("summary", { text: `${extras.length} extra file(s)`, title: entry.path || entry.name }),
+      el("pre", { class: "preview small", text: extras.length ? extras.join("\n") : "(the document only)" }),
+    ]);
+    const row = el("div", { class: "kit-row", title: `${entry.name} - ${entry.document || "?"}` },
+                  [head, desc, files, actions]);
+    if (entry.error) { row.appendChild(el("div", { class: "hint", text: `error: ${entry.error}` })); }
+    return row;
+  }
+
+  controls.renderSkills = function renderSkills(payload) {
+    const dom = controls.skillDom;
+    if (!dom || !dom.list) { return; }
+    const skills = (payload && Array.isArray(payload.skills)) ? payload.skills : [];
+    state.skills = skills;
+    dom.list.textContent = "";
+    for (const entry of skills) { dom.list.appendChild(skillRow(entry)); }
+    if (!skills.length) {
+      dom.list.appendChild(el("div", { class: "hint", text: "no skills installed: upload a folder with a SKILL.md, or a zip" }));
+    }
+    if (dom.dir) {
+      dom.dir.textContent = `${skills.length} skill(s) in ${payload && payload.dir ? payload.dir : "data/skills"}` +
+        `${payload && payload.enabled === false ? " (disabled by skills_enabled)" : ""}`;
+    }
+    if (ui.setSkillCount) { ui.setSkillCount(skills.length); }
+    return skills.length;
+  };
+
+  controls.refreshSkills = async function refreshSkills(verbose = false) {
+    const res = await api.skills();
+    if (!res.ok || !res.data) {
+      const dom = controls.skillDom;
+      if (dom && dom.list) {
+        dom.list.textContent = "";
+        dom.list.appendChild(el("div", { class: "hint", text: `GET /api/skills failed: ${res.error}` }));
+      }
+      if (verbose) { ui.toast(`skills unavailable: ${res.error}`, "warn", 5000); }
+      ui.activity(`GET /api/skills failed: ${res.error}`, "warn");
+      return null;
+    }
+    controls.renderSkills(res.data);
+    if (verbose) { ui.toast(`${(res.data.skills || []).length} skill(s) found`, "hint", 3000); }
+    return res.data;
+  };
+
+  controls.previewSkill = async function previewSkill(name) {
+    const res = await api.skill(name);
+    const dom = controls.skillDom;
+    if (!dom || !dom.preview) { return null; }
+    if (!res.ok || !res.data) {
+      dom.preview.textContent = `GET /api/skill/${name} failed: ${res.error}`;
+      ui.activity(`skill preview failed: ${res.error}`, "warn");
+      return null;
+    }
+    dom.preview.textContent = res.data.body || "(empty)";
+    dom.preview.title = `${res.data.name} (${(res.data.body || "").length} chars)`;
+    ui.activity(`read skill ${res.data.name}: ${(res.data.body || "").length} chars`, "info");
+    return res.data;
+  };
+
+  controls.deleteSkill = async function deleteSkill(name) {
+    const res = await api.deleteSkill(name);
+    if (!res.ok) {
+      const why = res.status === 404 ? "no such skill" : res.error;
+      ui.activity(`DELETE /api/skill/${name} -> ${res.status || "?"}: ${why}`, "warn");
+      ui.toast(`could not remove ${name}: ${why}`, "warn", 5000);
+      return false;
+    }
+    ui.activity(`removed skill ${res.data.removed || name}`, "info");
+    ui.toast(`removed skill ${res.data.removed || name}`, "hint", 4000);
+    await controls.refreshSkills();
+    return true;
+  };
+
+  // something File-shaped enough for uploadFiles, built from text typed into the drawer
+  function fileLike(relativePath, name, text) {
+    const bytes = new TextEncoder().encode(String(text == null ? "" : text));
+    return {
+      name: String(name || relativePath),
+      webkitRelativePath: String(relativePath),
+      size: bytes.byteLength,
+      arrayBuffer: async () => bytes.slice(0),
+    };
+  }
+
+  function junkFile(name, rel) {
+    const base = String(name || "").split(/[\\/]/).pop();
+    const path = String(rel || "").replace(/\\/g, "/");
+    return base.startsWith("._") || base === ".DS_Store" || path.includes("__MACOSX") ||
+      path.startsWith(".git/") || path.includes("/.git/");
+  }
+
+  // one folder = one skill: the first path segment names it, every file goes up as its own PUT and
+  // the server only calls it loadable once SKILL.md or a README has landed
+  controls.uploadFiles = async function uploadFiles(fileList) {
+    const all = [...(fileList || [])];
+    const files = all.filter((f) => !junkFile(f.name, f.webkitRelativePath || f.name));
+    const skipped = all.length - files.length;
+    if (!files.length) {
+      if (controls.skillDom) { controls.skillDom.progress.textContent = "nothing to upload"; }
+      ui.toast("no usable files: a skill needs SKILL.md or a README", "warn", 5000);
+      return null;
+    }
+    const first = String(files[0].webkitRelativePath || files[0].name).replace(/\\/g, "/");
+    const rawName = (first.includes("/") ? first.split("/")[0] : files[0].name.replace(/\.[^.]+$/, "")).trim() || "skill";
+    // the PUT route validates the folder name with the upload rule, which has no spaces, while the
+    // zip route uses the skill rule, which does: normalise here so a folder still installs
+    const folderName = rawName.replace(/[^\w.\- ]+/g, "-").replace(/[ .\-]+$/, "").replace(/^[ .\-]+/, "") || "skill";
+    if (folderName !== rawName) {
+      ui.activity(`skill folder "${rawName}" sent as "${folderName}" (the file-upload name rule)`, "info");
+    }
+    const dom = controls.skillDom;
+    if (dom) { dom.progress.textContent = `uploading ${folderName}: 0 of ${files.length}`; }
+    ui.activity(`installing skill "${folderName}" from ${files.length} file(s)${skipped ? `, skipping ${skipped} mac/junk file(s)` : ""}`, "info");
+    let loadable = false;
+    let lastSkills = null;
+    const failures = [];
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const rel = String(file.webkitRelativePath || file.name).replace(/\\/g, "/");
+      const inside = rel.startsWith(`${folderName}/`) ? rel.slice(folderName.length + 1) : file.name;
+      const bytes = await file.arrayBuffer();
+      const res = await api.putSkill(folderName, inside, bytes);
+      if (res.ok && res.data) {
+        loadable = !!res.data.loadable;
+        lastSkills = res.data.skills || lastSkills;
+      } else {
+        failures.push(`${inside}: ${res.error}`);
+      }
+      if (dom) {
+        dom.progress.textContent = `${i + 1} of ${files.length} files, ` +
+          (loadable ? "skill is loadable" : "still no SKILL.md or README");
+      }
+      if (lastSkills && dom && dom.list) { controls.renderSkills({ skills: lastSkills, dir: dom.dir ? dom.dir.textContent : "" }); }
+    }
+    if (dom && dom.list && lastSkills) { controls.renderSkills({ skills: lastSkills }); }
+    if (failures.length) {
+      const text = `${failures.length} file(s) refused: ${failures.slice(0, 3).join("; ")}`;
+      if (dom) { dom.progress.textContent = `${files.length} sent, ${text}`; }
+      ui.activity(`skill ${folderName}: ${text}`, "warn");
+      ui.toast(text, "warn", 8000);
+    } else {
+      ui.activity(`skill ${folderName} installed (${files.length} files, loadable ${loadable ? "yes" : "no"})`, "info");
+      ui.toast(`skill ${folderName} ${loadable ? "installed" : "uploaded but still not loadable"}`, loadable ? "hint" : "warn", 5000);
+    }
+    await controls.refreshSkills();
+    return { folderName, files: files.length, loadable, failures };
+  };
+
+  controls.uploadZip = async function uploadZip(file) {
+    if (!file) { return null; }
+    const dom = controls.skillDom;
+    const bytes = await file.arrayBuffer();
+    if (dom) { dom.progress.textContent = `uploading ${file.name} (${(bytes.byteLength / 1024).toFixed(0)} KB) as one zip...`; }
+    const stem = String(file.name || "").replace(/\.zip$/i, "");
+    const res = await api.zipSkill(bytes, stem);
+    if (!res.ok) {
+      const why = res.error || `http ${res.status}`;
+      if (dom) { dom.progress.textContent = `${file.name}: ${why}`; }
+      ui.activity(`POST /api/skills/zip failed: ${why}`, "warn");
+      ui.toast(`zip install failed: ${why}`, "error", 8000);
+      return res;
+    }
+    if (dom) { dom.progress.textContent = `installed ${res.data.name} from ${file.name}`; }
+    ui.activity(`installed skill ${res.data.name} from ${file.name}`, "info");
+    ui.toast(`skill ${res.data.name} installed`, "hint", 4000);
+    await controls.refreshSkills();
+    return res;
+  };
+
   controls.state = state;
   controls.fields = fields;
   build();
+  fillMotionClips();
+  controls.refreshBodies();
+  controls.refreshSkills();
   return controls;
 }

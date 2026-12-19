@@ -32,22 +32,33 @@ $zip = Join-Path (Join-Path $root $OutDir) "eve-$Version-win64.zip"
 function Say($text, $colour = "DarkGray") { Write-Host $text -ForegroundColor $colour }
 
 Say "assembling $stage" "Cyan"
-# a release folder that has been used holds state worth keeping: the avatar the user dropped on the
-# page, their sessions and media, and the logs that explain any problem they hit
-$keep = [ordered]@{}
-foreach ($runtime in @("data", "logs")) {
-    $path = Join-Path $stage $runtime
-    if (Test-Path $path) {
-        $hold = Join-Path $env:TEMP ("eve-keep-" + $runtime + "-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
-        Move-Item -Force $path $hold
-        $keep[$runtime] = $hold
-        Say "  keeping the existing $runtime from the previous release" "DarkGreen"
+New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+# Only the directories this script rebuilds are removed, and the user's state (`data`, `logs`) is
+# never moved again. A whole-tree wipe meant parking their avatar, sessions, memory and logs in TEMP
+# while the delete happened; when Windows refused to delete a folder full of 20 MB VRM files that
+# something else had just opened, the release folder came out empty and their state was left in a
+# temp directory with nothing telling them so.
+$directories = @("eve", "web", "native", "scripts", "tests", "docs")
+$files = @("README.md", "ARCHITECTURE.md", "pyproject.toml", ".env.example")
+$stale = New-Object System.Collections.Generic.List[string]
+foreach ($item in ($directories + $files)) {
+    $path = Join-Path $stage $item
+    if (-not (Test-Path $path)) { continue }
+    for ($attempt = 0; $attempt -lt 15; $attempt++) {
+        try {
+            Remove-Item -Recurse -Force -ErrorAction Stop $path
+            break
+        } catch {
+            if ($attempt -eq 14) { $stale.Add($item) } else { Start-Sleep -Milliseconds 1500 }
+        }
     }
 }
-if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-New-Item -ItemType Directory -Force -Path $stage | Out-Null
-foreach ($runtime in $keep.Keys) {
-    Move-Item -Force $keep[$runtime] (Join-Path $stage $runtime)
+if ($stale.Count -gt 0) {
+    Say ("  could not clear: " + ($stale -join ", ") + ". Stop the app (STOP_EVE.bat) and run this " +
+         "again - a running program holds its own files open on Windows. Nothing was lost: the user's " +
+         "data and logs were never touched.") "Red"
+    exit 1
 }
 
 $directories = @("eve", "web", "native", "scripts", "tests", "docs")
@@ -194,6 +205,15 @@ Get-ChildItem -Recurse -Directory -Force $archive | Where-Object { $_.Name -in @
 Get-ChildItem -Recurse -File -Force $archive -Include *.pyc, *.pyo -ErrorAction SilentlyContinue |
     Remove-Item -Force -ErrorAction SilentlyContinue
 foreach ($runtime in @("data", "logs", "work")) {
+# the six pack bodies are 115 MB of download, like the GGUFs: keep them in the release folder for
+# this machine, keep them out of the zip, and let fetch_vrm_pack.ps1 bring them back elsewhere
+$packModels = Join-Path $archive "web\samples\models"
+if (Test-Path $packModels) {
+    $sizeMB = [math]::Round((Get-ChildItem -Recurse -File $packModels |
+                             Measure-Object Length -Sum).Sum / 1MB, 0)
+    Remove-Item -Recurse -Force $packModels
+    Say "  left $sizeMB MB of pack bodies out of the zip (scripts\fetch_vrm_pack.ps1 fetches them)" "DarkGreen"
+}
     $path = Join-Path $archive $runtime
     if (Test-Path $path) { Remove-Item -Recurse -Force $path }
 }

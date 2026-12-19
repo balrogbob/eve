@@ -298,3 +298,28 @@ def test_idless_tool_calls_are_numbered_and_reused_consistently(cfg):
     second = brain.calls[1]["messages"]
     tool_rows = [m for m in second if m.get("role") == "tool"]
     assert [m["tool_call_id"] for m in tool_rows] == ids, "the brain sees the same ids it issued"
+
+
+def test_the_room_list_is_injected_and_said_to_outrank_the_eyes(cfg):
+    events = []
+    agent, brain, omni, world, tools, media, transcript, _ = make(
+        cfg, [Reply(text="ok", model="stub")], events)
+    world.build(prop_count=2)
+    context = "\n".join(m["content"] for m in agent.context_messages()
+                        if isinstance(m.get("content"), str))
+    assert "your world:" in context, "the room is handed over, not left for the model to ask for"
+    assert "Never conclude from a look" in context
+    assert "surfaces:" in context and "objects:" in context
+
+
+def test_a_brain_that_thinks_itself_silent_still_says_something(cfg):
+    """The worst failure is no output at all: it looks like the whole rig died. The user gets a
+    sentence they can act on and the log gets the setting to turn."""
+    events = []
+    agent, brain, omni, world, tools, media, transcript, _ = make(
+        cfg, [Reply(text="", model="stub", finish_reason="length")], events)
+    out = agent.run_turn(text="how many stools are in the room?")
+    assert out["reply"], "an empty answer is not an answer"
+    assert "could not finish" in out["reply"]
+    notes = [d for e, d in events if e == "note" and d.get("kind") == "error"]
+    assert notes and "output tokens" in notes[-1]["text"], notes

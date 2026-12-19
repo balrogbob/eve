@@ -11,6 +11,7 @@ No stacking, no sleeping contacts, no solver. Objects the avatar carries skip ph
 from __future__ import annotations
 
 import math
+import re
 import random
 import threading
 import time
@@ -27,6 +28,74 @@ MAX_STEP_S = 0.12          # clamp a frame gap so a paused tab cannot tunnel thr
 
 class WorldError(ValueError):
     pass
+
+
+def compass(degrees: float) -> str:
+    """A bearing in words, the way a person would say it."""
+    octant = int(((degrees % 360.0) + 22.5) // 45) % 8
+    return ("straight ahead", "ahead and to your right", "to your right",
+            "behind and to your right", "behind you", "behind and to your left",
+            "to your left", "ahead and to your left")[octant]
+
+
+def _surface_centre(surface: dict) -> tuple | None:
+    """The middle of a surface's footprint, from the rect the bridge measured for it."""
+    rect = surface.get("rect")
+    try:
+        (x0, z0), (x1, z1) = rect
+    except (TypeError, ValueError):
+        return None
+    return (round((float(x0) + float(x1)) / 2, 2), round((float(z0) + float(z1)) / 2, 2))
+
+
+def _fmt_centre(surface: dict, here: tuple | None = None) -> str:
+    """Where a surface is, and - when we know where she stands - how far away and in which direction.
+    The count alone let her say there were thirteen stools; the bearing is what lets her name one."""
+    centre = _surface_centre(surface)
+    if centre is None:
+        return ""
+    if here is None:
+        return " (%.2f, %.2f)" % centre
+    x, z, yaw = here
+    dx, dz = centre[0] - float(x), centre[1] - float(z)
+    bearing = compass(math.degrees(math.atan2(dx, dz)) - math.degrees(yaw))
+    return " (%.2f, %.2f) %.2f m %s" % (centre[0], centre[1], math.hypot(dx, dz), bearing)
+
+
+def _surface_digest(surfaces: list[dict], all_ids: bool = False, coords: bool = False,
+                    here: tuple | None = None) -> str:
+    """What the room can be stood on: one line per kind, with a count, the heights, and - as soon as
+    the context window can afford the characters - where each one is.
+
+    Listing the first eight surfaces hid thirteen stools, and the brain then reported, honestly, that
+    the room had no stools. Grouping keeps every kind visible and costs less than the flat list did;
+    the centres are what let her say which stool is nearest rather than only that thirteen exist.
+    """
+
+    def natural(ident: str) -> list:
+        return [int(part) if part.isdigit() else part.lower()
+                for part in re.split(r"(\d+)", ident)]
+
+    kinds: dict[str, list[dict]] = {}
+    for surface in surfaces:
+        ident = str(surface.get("id") or "")
+        kinds.setdefault(ident.rsplit("_", 1)[0] or ident, []).append(surface)
+
+    parts = []
+    for stem, group in kinds.items():
+        group = sorted(group, key=lambda s: natural(str(s.get("id"))))
+        tops = sorted(round(float(s.get("top_y") or 0.0), 2) for s in group)
+        height = ("top %.2fm" % tops[0] if len(set(tops)) == 1
+                  else "tops %.2f-%.2fm" % (tops[0], tops[-1]))
+        named = [f"{s.get('id')}{_fmt_centre(s, here)}" if coords else str(s.get("id"))
+                 for s in group]
+        if len(named) == 1:
+            parts.append(f"{named[0]} ({height})")
+            continue
+        shown = named if (all_ids or coords) else named[:3]
+        tail = ", ..." if len(named) > len(shown) else ""
+        parts.append(f"{stem} x{len(named)} ({', '.join(shown)}{tail}, {height})")
+    return "; ".join(parts) if parts else "none"
 
 
 class World:
@@ -70,8 +139,29 @@ class World:
             }
         return out
 
-    def summary_text(self, limit: int = 1600) -> str:
-        """A compact description of the world for the brain, so it rarely needs a vision call."""
+    def context_budget(self) -> int:
+        """How much room description this brain can be given, in characters.
+
+        We generated the room, so we know exactly where everything is and telling the model costs
+        nothing but tokens - the only reason to trim it is a small context window. Cloud models live
+        in 128k-1m, so they get the whole room; the limit follows whatever the endpoint advertised.
+        """
+        configured = int(self.cfg.get("world_context_chars") or 0)
+        if configured > 0:
+            return configured
+        tokens = int(self.cfg.get("brain_context") or 0)
+        if tokens >= 128_000:
+            return 9000
+        if tokens >= 32_000:
+            return 3500
+        if tokens >= 8_000:
+            return 1600
+        return 900
+
+    def summary_text(self, limit: int | None = None) -> str:
+        """A description of the world for the brain, so it rarely needs a vision call."""
+        limit = int(limit or self.context_budget())
+        verbose = limit >= 3000
         with self.lock:
             state = self.state
             if not state["built"]:
@@ -86,15 +176,25 @@ class World:
                          + (f", holding {held}" if held else ", hands empty"))
             lights = [x for x in state["lights"] if x.get("on", True)]
             lines.append(f"{len(lights)} lights on" if lights else "no lights are on")
-            lines.append("surfaces: " + ", ".join(
-                f"{s['id']} top {s['top_y']:.2f}m" for s in state["surfaces"][:8]))
+            lines.append("surfaces: " + _surface_digest(
+                state["surfaces"], all_ids=verbose, coords=verbose,
+                here=(float(avatar["x"]), float(avatar["z"]), float(avatar["yaw"]))))
             lines.append("objects:")
+            avatar = state["avatar"]
             for obj in state["objects"]:
-                where = ("held" if obj.get("attached_to") else
-                         f"on {obj['on_surface']}" if obj.get("on_surface") else
-                         f"floor" )
-                lines.append(f"  {obj['id']} {obj['label']!r} at ({obj['pos'][0]:.2f}, "
-                             f"{obj['pos'][1]:.2f}, {obj['pos'][2]:.2f}) {where}")
+                where = ("held in your hand" if obj.get("attached_to") else
+                         f"on {obj['on_surface']}" if obj.get("on_surface") else "on the floor")
+                pos = obj["pos"]
+                dx = float(pos[0]) - float(avatar["x"])
+                dz = float(pos[2]) - float(avatar["z"])
+                distance = math.hypot(dx, dz)
+                bearing = compass(math.degrees(math.atan2(dx, dz)) - math.degrees(avatar["yaw"]))
+                lines.append(f"  {obj['id']} {obj['label']!r} at ({pos[0]:.2f}, {pos[1]:.2f}, "
+                             f"{pos[2]:.2f}) {where}, {distance:.2f} m {bearing}")
+        if verbose:
+            lines.append("convention: metres, y up, at yaw 0 you face +z and +x is to your right; "
+                         "bearings are from where you are facing now, and this list is the whole "
+                         "room, seen or not")
         text = "\n".join(lines)
         return text if len(text) <= limit else text[:limit] + "\n  (…)"
 
@@ -238,6 +338,11 @@ class World:
         with self.lock:
             return [dict(s) for s in self.state["surfaces"]]
 
+    def _surface_names(self, limit: int = 8) -> list[str]:
+        """Some surface ids to offer in an error, preferring the kinds a person would ask for."""
+        names = [str(s.get("id")) for s in self.state["surfaces"]]
+        return names[:limit] if names else ["the floor"]
+
     def find_surface(self, ref) -> dict | None:
         needle = str(ref or "").strip().lower()
         for surface in self.surfaces():
@@ -292,12 +397,13 @@ class World:
                     op = {"op": str((raw or {}).get("op")), "error": f"{type(exc).__name__}: {exc}"}
                 if op:
                     applied.append(op)
-            if applied:
+            changed = [a for a in applied if "error" not in a]
+            if changed:
                 self.rev += 1
                 self.wake()
-        if applied:
-            payload = {"rev": self.rev, "ops": [a for a in applied if "error" not in a],
-                       "actor": actor}
+        changed = [a for a in applied if "error" not in a]
+        if changed:
+            payload = {"rev": self.rev, "ops": changed, "actor": actor}
             self._publish("world_patch", payload)
             for listener in self._listeners:
                 try:
@@ -314,17 +420,21 @@ class World:
             if obj is None:
                 raise WorldError(f"no object {op.get('id')!r}")
         if kind == "move":
-            if op.get("to"):
-                surface = self.find_surface(op["to"])
+            wanted = op.get("to") or op.get("surface") or op.get("on_surface")
+            if wanted:
+                surface = self.find_surface(wanted)
                 if surface is None:
-                    raise WorldError(f"no surface {op['to']!r}")
+                    raise WorldError(f"no surface {str(wanted)!r}; try one of "
+                                     f"{', '.join(self._surface_names(6))}")
                 (x0, z0), (x1, z1) = surface["rect"]
                 pos = [(x0 + x1) / 2, surface["top_y"] + obj["size"][1] / 2, (z0 + z1) / 2]
                 obj["on_surface"] = surface["id"]
             else:
                 pos = _vec(op.get("pos"))
                 if pos is None:
-                    raise WorldError("move needs pos or to")
+                    raise WorldError("move needs pos, or a surface to move onto")
+            if op.get("yaw") is not None:      # rotate is the pure verb, but do not silently drop it
+                obj["yaw"] = _round(float(op["yaw"]))
             obj["pos"] = [_round(v) for v in pos]
             obj["vel"] = [0.0, 0.0, 0.0]
             obj["attached_to"] = None
@@ -374,9 +484,11 @@ class World:
             obj["on_surface"] = None
             obj["rest_y"] = _round(obj["pos"][1] - obj["size"][1] / 2)
         elif kind == "place":
-            surface = self.find_surface(op.get("surface"))
+            wanted = op.get("surface") or op.get("on_surface") or op.get("to")
+            surface = self.find_surface(wanted)
             if surface is None:
-                raise WorldError(f"no surface {op.get('surface')!r}")
+                raise WorldError(f"no surface {str(wanted)!r}; try one of "
+                                 f"{', '.join(self._surface_names(6))}")
             (x0, z0), (x1, z1) = surface["rect"]
             offset = _vec(op.get("offset")) or [0.0, 0.0, 0.0]
             pos = [(x0 + x1) / 2 + offset[0], surface["top_y"] + obj["size"][1] / 2,
@@ -526,16 +638,59 @@ class World:
     def set_avatar(self, **fields) -> None:
         self.apply_ops([{"op": "avatar", **fields}], actor="body")
 
+    def _surface_target(self, ref) -> dict | None:
+        """A piece of furniture expressed the way an object is, so one verb covers both."""
+        surface = self.find_surface(ref)
+        if surface is None:
+            return None
+        (x0, z0), (x1, z1) = surface["rect"]
+        return {"id": surface["id"], "label": surface.get("label") or surface["id"],
+                "pos": [_round((x0 + x1) / 2), float(surface.get("top_y") or 0.0),
+                        _round((z0 + z1) / 2)],
+                "size": [_round(abs(x1 - x0)), 0.0, _round(abs(z1 - z0))]}
+
+    def _point_target(self, ref) -> dict | None:
+        """[x, z], [x, y, z], or the same numbers inside a string. Small models hand coordinates over
+        in whatever shape they happened to write, and `"[1.4, 0.5, -2.2]"` is not a thing worth
+        failing a turn over."""
+        value = ref
+        if isinstance(value, str):
+            value = [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", value)]
+        if not isinstance(value, (list, tuple)) or len(value) not in (2, 3):
+            return None
+        try:
+            x, z = float(value[0]), float(value[-1])
+        except (TypeError, ValueError):
+            return None
+        return {"id": f"({x:.2f}, {z:.2f})", "label": "that spot", "pos": [x, 0.0, z],
+                "size": [0.0, 0.0, 0.0]}
+
+    def _name_suggestions(self, limit: int = 6) -> list[str]:
+        """A handful of real ids, for an error message the model can act on."""
+        names = [str(o["id"]) for o in self.state["objects"][:3]]
+        names += [str(s["id"]) for s in self.state["surfaces"][:3]]
+        return names[:limit]
+
     def walk_to(self, ref, step: float = 0.0) -> dict:
-        """Straight line to the object, clamped to the room, then face it. The browser animates it."""
-        target = self.find(ref)
+        """Straight line to a thing, a piece of furniture, or a spot - clamped to the room, then face
+        it. The browser animates the move.
+
+        The world list names surfaces (`stool_4`) just as readily as objects, so this resolves
+        objects, surfaces and a bare [x, z] alike. Refusing `stool_4` because it is not technically an
+        *object* is what made her face a stool from across the room instead of walking up to it.
+        """
+        target = self.find(ref) or self._surface_target(ref) or self._point_target(ref)
         if target is None:
-            raise WorldError(f"no object {ref!r}")
+            raise WorldError(f"nothing in the room answers to {ref!r}; use an id from your world "
+                             f"list (for example {', '.join(self._name_suggestions())}) or a "
+                             f"[x, z] position")
         avatar = dict(self.state["avatar"])
         tx, tz = target["pos"][0], target["pos"][2]
         dx, dz = tx - avatar["x"], tz - avatar["z"]
         distance = math.hypot(dx, dz)
-        stop = float(step) or max(0.55, (max(target["size"]) / 2) + 0.45)
+        # stand beside the footprint, not behind the tallest dimension: a 1.2 m shovel is narrow
+        footprint = max(target["size"][0], target["size"][-1])
+        stop = float(step) or max(0.55, (footprint / 2) + 0.45)
         if distance > stop:
             scale = (distance - stop) / distance
             nx, nz = avatar["x"] + dx * scale, avatar["z"] + dz * scale

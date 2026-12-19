@@ -136,6 +136,7 @@ class Brain:
         out.sort(key=lambda m: (m["id"].lower()))
         with self._lock:
             self._models, self._models_ts = out, time.time()
+        self._note_context(out)
         return out
 
     def check(self) -> dict:
@@ -156,10 +157,16 @@ class Brain:
             "messages": messages,
             "stream": True,
             "stream_options": {"include_usage": True},
-            "max_tokens": int(max_tokens or self.cfg.get("brain_max_tokens")),
+            "max_tokens": int(max_tokens or self._budgets()[0]),
             "temperature": float(self.cfg.get("brain_temperature")
                                  if temperature is None else temperature),
         }
+        reasoning = self._budgets()[1]
+        if reasoning > 0:
+            # two spellings, because servers disagree: llama.cpp reads thinking_budget, OpenAI-style
+            # routers read reasoning.budget_tokens, and one of them being ignored is harmless
+            payload["reasoning"] = {"budget_tokens": reasoning}
+            payload["thinking_budget"] = reasoning
         if tools:
             payload["tools"] = tools
             if tool_choice:
@@ -170,9 +177,55 @@ class Brain:
         except BrainError as exc:
             reply = self._recover(payload, exc, on_delta, started)
         reply.ms = round((time.time() - started) * 1000, 1)
+        if not reply.text and not reply.tool_calls and reply.finish_reason == "length":
+            reply = self._after_truncation(payload, messages, on_delta, reply, started)
         if tools and reply.tools_dropped:
             _absorb_inline_tool_calls(reply, tools)
         return reply
+
+    def _budgets(self) -> tuple[int, int]:
+        """(output tokens, reasoning tokens) for one request.
+
+        The defaults come from the context window the endpoint advertises: an eighth of it for the
+        answer, three quarters of that for the thinking. A 524k model therefore gets a 65k reply
+        budget with 49k of it available to reasoning, and a 32k model gets 4k. All three numbers are
+        settable from the page, and a hand-set budget simply skips the arithmetic.
+        """
+        context = int(self.cfg.get("brain_context") or 0)
+        output = int(self.cfg.get("brain_max_tokens") or 0)
+        if output <= 0:
+            output = max(1024, context // 8) if context >= 8192 else 8196
+        reasoning = int(self.cfg.get("brain_reasoning_cap") or 0)
+        if reasoning <= 0:
+            reasoning = max(512, int(output * 0.75))
+        return output, min(reasoning, output)
+
+    def _after_truncation(self, payload: dict, messages, on_delta,
+                          reply: Reply, started: float) -> Reply:
+        """The model thought itself into the wall: the output budget went to reasoning and the answer
+        never started. Say so, then ask once more with room - otherwise all the user gets is silence,
+        which looks like a broken rig rather than a small number in a setting."""
+        output, _ = self._budgets()
+        context = int(self.cfg.get("brain_context") or 0)
+        wanted = max(int(payload.get("max_tokens") or 0) * 2, output, 16384)
+        if context > 0:
+            wanted = min(wanted, max(1024, context // 4))  # never claim more than a quarter of it
+        LOG.warning("brain used all %d output tokens on thinking and answered nothing "
+                    "(finish=length); retrying with %d - raise brain_max_tokens or the thinking "
+                    "cap in the drawer if this keeps happening",
+                    int(payload.get("max_tokens") or 0), wanted)
+        nudge = [{"role": "user", "content":
+                  "Your last answer was cut off before you said anything. Answer now, in two spoken "
+                  "sentences, with as little further reasoning as you can."}]
+        try:
+            again = self._attempt({**payload, "max_tokens": wanted,
+                                   "messages": list(messages) + nudge},
+                                  on_delta, stream=bool(payload.get("stream")))
+        except BrainError as exc:
+            LOG.warning("the truncation retry failed too: %s", exc)
+            return reply
+        again.ms = round((time.time() - started) * 1000, 1)
+        return again if (again.text or again.tool_calls) else reply
 
     def _recover(self, payload: dict, error: BrainError, on_delta, started: float) -> Reply:
         """A provider rejected the request; retry the least exotic version of it."""
@@ -214,6 +267,34 @@ class Brain:
         return (("HTTP 400" in text or "HTTP 422" in text) and "model" in lowered
                 and any(h in lowered for h in ("not found", "does not exist", "not available",
                                                "unknown", "no such", "invalid")))
+
+    def _note_context(self, models: list[dict]) -> None:
+        """Remember the context window of the model in use, so the description of the room that goes
+        into every prompt can be sized to it. We generated the room and know where everything is; a
+        128k cloud model should be told all of it, a 4k local one should not drown in it."""
+        wanted = str(self.cfg.get("brain_model") or "")
+        pick = next((x for x in models if str(x.get("id")) == wanted), None)
+        if pick is None:
+            pick = models[0] if models else None
+        if pick is None:
+            return
+        try:
+            context = int(pick.get("context") or 0)
+        except (TypeError, ValueError):
+            context = 0
+        if context <= 0:
+            return
+        stored = int(self.cfg.get("brain_context") or 0)
+        detected = int(self.cfg.get("brain_context_detected") or 0)
+        self.cfg.set("brain_context_detected", context, save=True)
+        if stored and stored != detected:
+            if stored != context:
+                LOG.info("keeping the hand-set %d token context; the endpoint claims %d",
+                         stored, context)
+            return
+        self.cfg.set("brain_context", context, save=True)
+        LOG.info("brain model %s reports a %d token context window; the answer budget is %d tokens",
+                 pick.get("id"), context, self._budgets()[0])
 
     def _advertised_model(self) -> str:
         """The first model the endpoint actually offers, or an empty string if it will not say."""

@@ -20,6 +20,7 @@ from urllib.parse import quote_plus, urljoin, urlparse
 import httpx
 
 from . import capture, log, media as M
+from . import skills as skills_mod
 
 LOG = log.get("tools")
 
@@ -80,7 +81,10 @@ TOOL_SPECS: list[dict] = [
     fn("set_light", "Turn a light on or off, or change its colour and strength.",
        {"id": S(), "on": B(), "intensity": N(minimum=0, maximum=6),
         "color": S(description="hex like #ffd9a0")}, ["id"]),
-    fn("walk_to", "Walk your body to an object and face it.", {"id": S()}, ["id"]),
+    fn("walk_to", "Walk your body to a thing and face it: an object, a piece of furniture from your "
+                  "world list, or a position.",
+       {"id": S(description="object id (bottle_1), surface id (stool_4, bar_counter_1), or [x, z]")},
+       ["id"]),
     fn("face", "Turn your body toward an object or a position.",
        {"target": S(description="object id or [x, y, z]")}, ["target"]),
     fn("set_expression", "Show a feeling on your face. Call it with the reply, not after it.",
@@ -89,6 +93,17 @@ TOOL_SPECS: list[dict] = [
     fn("set_gesture", "Move your body: wave, point, nod, shrug, bow, think or dance.",
        {"name": S(enum=["wave", "point", "nod", "shake", "shrug", "bow", "think", "dance", "idle"]),
         "ms": I(default=1600)}, ["name"]),
+    fn("list_skills", "List the skill folders the user has installed: name, description and what "
+                      "other files each one holds.", {}, []),
+    fn("use_skill", "Load a skill's instructions. Read it before working on something it covers - "
+       "the body says how to do the job, the extras are guides you can read after.",
+       {"name": S()}, ["name"]),
+    fn("skill_file", "Read one of a skill's other files (a guide, an example, a script).",
+       {"name": S(), "path": S(description="path inside the skill folder")}, ["name", "path"]),
+    fn("compact_now", "Write a handoff document for this conversation into the system temp folder "
+       "and drop the older part from your context. Use it when you have said a lot and the session "
+       "is about to be cut off.",
+       {"focus": S(description="what the next part of the session will be about")}, []),
     fn("set_view", "Change the viewer's camera: orbit, third person, first person, or a front "
        "portrait of your face.", {"mode": S(enum=["orbit", "third", "first", "front"])}, ["mode"]),
     fn("rebuild_world", "Generate a new room or building from a seed. This replaces everything.",
@@ -119,7 +134,7 @@ READONLY = {"see_screen", "look_at_image", "watch_video", "listen", "say", "worl
 
 class Tools:
     def __init__(self, cfg, omni, world, memory, media, speaker=None, confirm=None, emit=None,
-                 audio=None):
+                 audio=None, motion=None, skills=None):
         self.cfg = cfg
         self.omni = omni
         self.world = world
@@ -130,6 +145,20 @@ class Tools:
         self.confirm = confirm or (lambda action, detail: True)
         self._emit = emit or (lambda event, data: None)
         self.audio = audio  # eve.audio.io, when the native backend is available
+        self._motion = motion  # eve.motion.MotionPack, built on first use when not supplied
+        self.skills = skills    # eve.skills.Skills, when the user has installed any
+        self.compact = None     # bound to Agent.compact by Eve, so a tool can shorten its own history
+
+    @property
+    def motion(self):
+        """The clip pack. An absent pack is normal: the tools then work exactly as they did before,
+        and `set_gesture` simply offers fewer names."""
+        if self._motion is None:
+            from . import motion as motion_mod
+            paths = self.cfg.paths()
+            self._motion = motion_mod.MotionPack(
+                paths["web"], uploads=paths["uploads"] / "avatar.vrm")
+        return self._motion
 
     # ------------------------------------------------------------------ definitions
     def definitions(self) -> list[dict]:
@@ -147,7 +176,22 @@ class Tools:
                 continue
             if name == "listen" and self.audio is None and not capture.have_ffmpeg():
                 continue
+            if name in ("list_skills", "use_skill", "skill_file") and not self._have_skills():
+                continue
+            if name == "compact_now" and not self.cfg.get("context_compact"):
+                continue
             out.append(spec)
+        choices = self.motion.gesture_choices()
+        if choices:
+            # a small model cannot invent a clip name it has never seen, so the enum is the pack
+            # itself: fewer clips, fewer choices, no dead names. Copy the spec, because TOOL_SPECS is
+            # shared and must not be rewritten by whichever machine happens to have the pack.
+            for position, spec in enumerate(out):
+                if spec.get("function", {}).get("name") == "set_gesture":
+                    spec = json.loads(json.dumps(spec))
+                    spec["function"]["parameters"]["properties"]["name"]["enum"] = choices
+                    out[position] = spec
+                    break
         return out
 
     def call(self, name: str, args: dict | None = None, ident: dict | None = None) -> dict:
@@ -178,6 +222,11 @@ class Tools:
                    "ms": result["ms"]}
         payload.update({k: v for k, v in (ident or {}).items() if k in ("turn_id", "id")})
         self._emit("tool_result", payload)
+        if result.get("ok") and self.cfg.get("avatar_motion"):
+            # the body moves because the hand did something, not because the model remembered to ask
+            clip = self.motion.for_tool(name, args)
+            if clip is not None:
+                self._emit("motion", self.motion.event(clip, f"tool:{name}"))
         return result
 
     # ------------------------------------------------------------------ senses
@@ -261,10 +310,11 @@ class Tools:
             note = f"{note}; used the desktop screen instead"
             fallback = True
         ref = self.media.save(png, "eyes", "jpg")
-        answer = self.omni.describe(png, args.get("question") or
-                                    "Describe what is in front of me, and name anything on tables "
-                                    "or shelves.", "image/jpeg")
-        return {"text": answer["text"], "media": ref, "camera": camera, "how": note,
+        question = args.get("question") or (
+            "Describe what is in front of you, and name anything on tables or shelves you can see.")
+        answer = self.omni.describe(png, question, "image/jpeg")
+        report = _eye_report(camera, avatar, answer["text"], fallback)
+        return {"text": report, "media": ref, "camera": camera, "how": note,
                 "fallback": fallback, "ms": answer.get("ms")}
 
     def _tool_move_object(self, args) -> dict:
@@ -336,6 +386,44 @@ class Tools:
                 op[key] = args[key]
         applied = self.world.apply_ops([op], actor="agent")
         return _op_result(applied, f"light {args['id']} changed")
+
+    def _have_skills(self) -> bool:
+        return bool(self.skills is not None and self.cfg.get("skills_enabled")
+                    and self.skills.listing())
+
+    def _tool_list_skills(self, args) -> dict:
+        entries = self.skills.listing()
+        lines = [f"- {e['name']}: {e.get('description') or 'no description'}"
+                 + (f" [also: {', '.join(e['extras'][:4])}]" if e.get("extras") else "")
+                 for e in entries]
+        return {"ok": True, "text": "\n".join(lines) or "no skills installed",
+                "count": len(entries)}
+
+    def _tool_use_skill(self, args) -> dict:
+        try:
+            name, body = self.skills.read(args["name"])
+        except skills_mod.SkillError as exc:
+            return {"ok": False, "error": str(exc)}
+        # a skill is instructions the user installed, not a description of the world
+        return {"ok": True, "text": f"skill {name}:\n{body[:6000]}", "skill": name,
+                "truncated": len(body) > 6000}
+
+    def _tool_skill_file(self, args) -> dict:
+        try:
+            rel, body = self.skills.read_file(args["name"], args["path"])
+        except skills_mod.SkillError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "text": body[:6000], "path": rel, "truncated": len(body) > 6000}
+
+    def _tool_compact_now(self, args) -> dict:
+        if self.compact is None:
+            return {"ok": False, "error": "compaction is not wired in this process"}
+        result = self.compact(focus=str(args.get("focus") or ""))
+        if not result.get("ok"):
+            return {"ok": False, "error": result.get("error") or "compaction failed"}
+        return {"ok": True, "text": f"handoff written to {result['path']}; "
+                                    f"context went from {result['tokens_before']} to "
+                                    f"{result['tokens_after']} tokens", **result}
 
     def _tool_walk_to(self, args) -> dict:
         info = self.world.walk_to(args["id"])
@@ -576,6 +664,36 @@ def _op_result(applied: list[dict], summary: str) -> dict:
     detail = applied[0] if applied else {}
     return {"ok": True, "text": summary, "state": {k: detail.get(k) for k in
             ("id", "pos", "on_surface", "attached_to", "yaw") if k in detail}}
+
+
+def _eye_report(camera: dict, avatar: dict, text: str, fallback: bool) -> str:
+    """Say where the eyes were pointing, in the answer itself.
+
+    A 1024x576 frame from the top of her head covers a narrow cone, and the desktop fallback may not
+    contain the room at all. Without that stated in the result, a small brain concludes a stool does
+    not exist because it was out of shot - which is exactly what happened.
+    """
+    from .world import compass
+
+    yaw = math.degrees(float(camera.get("yaw") or 0.0))
+    pitch = math.degrees(float(camera.get("pitch") or 0.0))
+    fov = int(camera.get("fov") or 60)
+    if abs(pitch) < 3.0:
+        aim = "level"
+    elif pitch < 0:
+        aim = "%.0f deg down" % pitch
+    else:
+        aim = "%.0f deg up" % pitch
+    if fallback:
+        lead = ("what this machine's screen showed, not what your own eyes saw, so the room may not "
+                f"even be in the picture: ")
+    else:
+        lead = (f"what your eyes saw from ({float(avatar.get('x', 0.0)):.2f}, "
+                f"{float(avatar.get('z', 0.0)):.2f}) facing {compass(yaw)} ({yaw:.0f} deg), "
+                f"{fov} deg cone, camera {aim}: ")
+    return (lead + str(text).strip() +
+            "\n[your view is a narrow cone. Something absent from this picture may still be in the "
+            "room: the world context you were given is the authority on what exists and where.]")
 
 
 def _digest(result) -> str:

@@ -310,8 +310,21 @@ export function createUi(handlers = {}) {
     const world = health.world || {};
     ui.stat("world", `rev ${world.rev ?? "-"} / ${world.objects ?? 0} obj`, world.built ? "ok" : "warn");
     const body = health.body || {};
-    ui.stat("body", `${body.clients ?? "?"} client(s) / ${body.avatar ? "vrm" : "capsule"}`,
+    const motionState = body.motion || {};
+    ui.stat("body", `${body.clients ?? "?"} client(s) / ${body.avatar ? "vrm" : "capsule"}` +
+            `${motionState.clips ? ` / ${motionState.clips} clips` : ""}`,
             body.clients ? "ok" : "warn");
+    const skills = health.skills || null;
+    if (skills) {
+      ui.stat("skills", `${skills.skills ?? (skills.names || []).length ?? 0} skill(s)`,
+              skills.enabled === false ? "warn" : "ok");
+      if (skills.names && skills.names.length) {
+        const cell = document.querySelector('#statusbar [data-k="skills"]');
+        if (cell) { cell.title = `${skills.names.join(", ")}\n${skills.dir || ""}`; }
+      }
+    } else {
+      ui.stat("skills", "this server has no /api/skills", "warn");
+    }
     const gpu = health.gpu || health.vram || {};
     if (gpu.name || gpu.vram_total_mb) {
       ui.stat("gpu", `${gpu.name || "gpu"} ${gpu.vram_used_mb ?? "?"}/${gpu.vram_total_mb ?? "?"} MB`);
@@ -330,6 +343,7 @@ export function createUi(handlers = {}) {
     ui.stat("client", id ? String(id).slice(0, 8) : "connecting", id ? "ok" : "warn");
   };
   ui.setAvatar = (text, cls = "") => ui.stat("avatar", text, cls);
+  ui.setSkillCount = (n) => ui.stat("skills", `${n} skill(s)`, "ok");
   ui.setRev = (rev) => { if (dom.worldRev) { dom.worldRev.textContent = `rev ${rev}`; } };
 
   ui.setOffline = (flag, note) => {
@@ -354,10 +368,15 @@ export function createUi(handlers = {}) {
     const frag = document.createDocumentFragment();
     for (const item of list) {
       const cls = `obj${item.id === selectedId ? " sel" : ""}${item.hidden ? " hidden-obj" : ""}`;
-      const row = h("div", { class: cls, data: "", "data-id": item.id, title: `${item.id} (${item.kind || "prop"})` }, [
+      const row = h("div", {
+        class: cls, data: "", "data-id": item.id,
+        title: `${item.id} (${item.kind || "prop"})` +
+          `${item.hidden ? " hidden" : ""}${item.attached_to ? ` held by ${item.attached_to}` : ""}` +
+          `${item.on_surface ? ` resting on ${item.on_surface}` : ""}`,
+      }, [
         h("span", { class: "label", text: item.label || item.id }),
-        h("span", { class: "kind", text: item.kind || "" }),
-        h("span", { class: "pos", text: fmtPos(item.pos) + (item.yaw !== undefined ? `  yaw ${item.yaw.toFixed(2)}` : "") + (item.attached_to ? "  held" : "") }),
+        h("span", { class: "kind", text: item.attached_to ? "held" : (item.kind || "") }),
+        h("span", { class: "pos", text: `${fmtPos(item.pos)}  yaw ${(item.yaw || 0).toFixed(2)}  ${item.id}` }),
       ]);
       row.addEventListener("click", () => {
         selectedId = item.id;

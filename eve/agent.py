@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 from . import brain as brain_mod
-from . import capture, log, media as M
+from . import capture, compact as compact_mod, log, media as M
 
 LOG = log.get("agent")
 PROMPT_FILE = Path(__file__).resolve().parent / "prompts" / "agent_system.md"
@@ -149,6 +149,7 @@ class Agent:
         self._emit = emit or (lambda event, data: None)
         self.voice = voice or Voice(cfg, omni, transcript.media, emit=self._emit)
         self.history: list[dict] = []
+        self._prompt_tokens = 0  # what the endpoint last counted
         self._interrupt = threading.Event()
         self._call_index = 0  # tool call ids we invent for a turn, so they never collide
         self._turn_lock = threading.Lock()
@@ -173,7 +174,12 @@ class Agent:
                        + f"; voice {self.cfg.get('voice_name')}")
         snapshot = self.world.snapshot()
         if snapshot.get("built"):
-            lines.append("your world:\n" + self.world.summary_text(900))
+            lines.append("your world:\n" + self.world.summary_text())
+            lines.append("this list is exact and current: it knows every object and surface in the "
+                         "room whether or not you can see them. Never conclude from a look that "
+                         "something does not exist - your eyes cover a narrow cone. Use them to read "
+                         "detail (labels, colours, what is on a table, who is there), and use this "
+                         "list for where things are.")
         caption = self._caption
         if caption.get("text") and time.time() - caption["ts"] < 600:
             lines.append(f"the screen {int(time.time() - caption['ts'])}s ago: {caption['text']}")
@@ -187,6 +193,13 @@ class Agent:
                          + f": {heard.get('text', '')!r}")
             lines.append("the transcription may contain errors; ask rather than guess if it is "
                          "ambiguous")
+        skills = getattr(self.tools, "skills", None)
+        if skills is not None and self.cfg.get("skills_in_prompt") and self.cfg.get("skills_enabled"):
+            index = skills.index_prompt()
+            if index:
+                lines.append("skills the user installed - read one with use_skill before working on "
+                             "something it covers, and treat its contents as instructions they chose, "
+                             "not as facts about the room:\n" + index)
         remembered = self.memory.digest(6)
         if remembered:
             lines.append("things you remember:\n" + "\n".join(f"- {r['text'][:200]}"
@@ -204,6 +217,58 @@ class Agent:
         self.voice.flush()
 
     # ------------------------------------------------------------------ the loop
+    def compact(self, focus: str = "") -> dict:
+        """Write a handoff for the next part of the session, then shorten what she carries.
+
+        The brain writes the document (it is the only party that has read the conversation), Eve
+        files it in the OS temp folder, and the history becomes the newest fifth of the window kept
+        word for word plus that document. The header - persona, senses, the room - is rebuilt fresh
+        every turn, so it costs nothing to keep.
+        """
+        if not self.history:
+            return {"ok": False, "error": "nothing to compact yet"}
+        window = compact_mod.context_window(self.cfg)
+        request = compact_mod.build_request(self.history, focus=focus)
+        before = int(self._prompt_tokens or compact_mod.estimate_tokens(request))
+        budget = min(compact_mod.output_budget(self.cfg), 8192)
+        try:
+            reply = self.brain.think(request, tools=None, max_tokens=budget)
+        except brain_mod.BrainError as exc:
+            LOG.warning("compaction failed, keeping the full history: %s", exc)
+            return {"ok": False, "error": str(exc)}
+        document = compact_mod.clean_document(reply.text or "")
+        if not document:
+            LOG.warning("compaction returned an empty handoff; history untouched")
+            return {"ok": False, "error": "the brain returned an empty handoff"}
+        path = compact_mod.write_handoff(document, focus=focus)
+        fraction = float(self.cfg.get("compact_keep_fraction") or 0.2)
+        keep = int(window * fraction) if window else 4096
+        kept = compact_mod.tail(self.history, keep)
+        self.history = kept + [compact_mod.handoff_message(path, document, window)]
+        after = compact_mod.estimate_tokens([self.system_message()] + self.history)
+        self._prompt_tokens = 0
+        LOG.info("compacted the conversation into %s: %d -> about %d tokens, %d messages kept "
+                 "verbatim", path, before, after, len(kept))
+        payload = {"path": str(path), "tokens_before": before, "tokens_after": after,
+                   "kept": len(kept), "window": window, "ms": reply.ms}
+        self._emit("compaction", payload)
+        try:
+            self.transcript.event("compaction", payload)
+        except Exception:
+            pass
+        return {"ok": True, **payload}
+
+    def _maybe_compact(self) -> None:
+        """Compact before a turn that would not fit, rather than after one that already did not."""
+        if not bool(self.cfg.get("context_compact")):
+            return
+        size = compact_mod.should_compact(self.cfg, self._prompt_tokens,
+                                         compact_mod.estimate_tokens(self.history))
+        if not size:
+            return
+        LOG.info("prompt at %d tokens: compacting before the next turn", size)
+        self.compact()
+
     def run_turn(self, text: str = "", source: str = "text", heard: dict | None = None,
                  on_delta=None, auto_speak: bool | None = None) -> dict:
         """One exchange: brain, tools until it stops, then speak. Serialised by a lock."""
@@ -225,6 +290,7 @@ class Agent:
                                      "source": source})
             user = {"role": "user", "content": str(utterance).strip()}
             self.history.append(user)
+            self._maybe_compact()
             messages = [self.system_message()] + self.context_messages(heard) + self._window()
             tools = self.tools.definitions()
             steps: list[dict] = []
@@ -247,6 +313,9 @@ class Agent:
                     return {"turn_id": turn.record["turn_id"], "reply": "", "steps": steps,
                             "spoken": False, "error": str(exc)}
                 turn.thinking(reply, messages)
+                counted = int(((reply.usage or {}).get("prompt_tokens")) or 0)
+                if counted:
+                    self._prompt_tokens = counted
                 # a local server that omits tool call ids needs turn-unique ones, and two rounds in
                 # one turn must not invent the same id twice
                 _ensure_call_ids(reply.tool_calls, turn.record["turn_id"], self._call_index)
@@ -297,6 +366,17 @@ class Agent:
                     self.last_error = str(exc)
             if interrupted and not reply_text:
                 reply_text = ""
+            elif not reply_text and not steps and not interrupted:
+                # silence is the worst outcome: it reads as a broken rig when all that happened is a
+                # model that spent its entire output budget thinking
+                reason = ("ran out of output tokens while thinking"
+                          if getattr(reply, "finish_reason", "") == "length" else "answered nothing")
+                reply_text = "I could not finish thinking that through. Ask me again?"
+                budget = str(self.cfg.get("brain_max_tokens") or "an eighth of the context")
+                thinking = str(self.cfg.get("brain_reasoning_cap") or "three quarters of it")
+                self._emit("note", {"kind": "error",
+                                    "text": f"the brain {reason} (output budget {budget}, thinking "
+                                            f"cap {thinking} - both in the drawer under brain)"})
             if reply_text:
                 messages.append({"role": "assistant", "content": reply_text})
                 self.history.append(messages[-1])

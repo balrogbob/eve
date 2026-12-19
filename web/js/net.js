@@ -110,6 +110,21 @@ export function createApi(base = "") {
     levelJsonUrl: () => u("/api/world/level.json"),
     navmeshUrl: () => u("/api/world/navmesh.obj"),
     kits: () => getJson(u("/api/assets/kits")),
+    // skills: folders of markdown under data/skills, installed from the drawer
+    skills: (opts) => getJson(u("/api/skills"), Object.assign({ quiet: true }, opts)),
+    skill: (name) => getJson(u(`/api/skill/${encodeURIComponent(name)}`)),
+    putSkill: (name, path, bytes) =>
+      request("PUT", u(`/api/skill?name=${encodeURIComponent(name)}&path=${encodeURIComponent(path)}`), {
+        body: bytes,
+        headers: { "Content-Type": "text/markdown; charset=utf-8" },
+      }),
+    zipSkill: (bytes, name = "") =>
+      request("POST", u(`/api/skills/zip${name ? `?name=${encodeURIComponent(name)}` : ""}`), {
+        body: bytes,
+        headers: { "Content-Type": "application/zip" },
+      }),
+    deleteSkill: (name) => request("DELETE", u(`/api/skill/${encodeURIComponent(name)}`)),
+    bodies: () => getJson(u("/api/bodies"), { quiet: true }),
     assetPreview: (body) => request("POST", u("/api/assets/preview"), { body, binary: true }),
     renderDone: (render_id, image_b64, w, h) =>
       request("POST", u("/api/world/render_done"), { body: { render_id, image_b64, w, h } }),

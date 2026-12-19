@@ -79,9 +79,41 @@ SPEC: dict[str, tuple] = {
     "brain_model": (str, "", "brain", "model id from GET /v1/models"),
     "brain_max_msgs": (int, 24, "brain", "how much history to keep before summarising"),
     "brain_temperature": (float, 0.6, "brain", "sampling temperature for the brain"),
-    "brain_max_tokens": (int, 600, "brain", "reply length cap"),
+    "brain_max_tokens": (int, 0, "brain", "output budget in tokens, thinking included; 0 means one "
+                                          "eighth of brain_context, leaving the other seven eighths "
+                                          "for the prompt. A reasoning model spends most of this "
+                                          "before it says anything, and a cap in the hundreds "
+                                          "truncates the answer into silence"),
     "brain_timeout_s": (float, 300.0, "brain", "seconds to wait for the brain to answer; local and "
                                          "queued models are slow, do not set this below a minute"),
+    "brain_context": (int, 0, "brain", "context window of the brain model in tokens; 0 means take "
+                                       "whatever the endpoint reports when models are polled. Set it "
+                                       "by hand when detection fails or lies - a value you typed is "
+                                       "never overwritten"),
+    "brain_context_detected": (int, 0, "brain", "what the endpoint last reported, kept separate so a "
+                                                "hand-set brain_context survives a models poll"),
+    "brain_max_tokens": (int, 0, "brain", "output budget, thinking included; 0 means one eighth of "
+                                          "brain_context, which is what leaves room for the room "
+                                          "description and the history in the other seven eighths"),
+    "brain_reasoning_cap": (int, 0, "brain", "how much of the output budget the model may spend "
+                                             "thinking; 0 means three quarters of it, so some of the "
+                                             "budget is always left for the answer itself"),
+    "context_compact": (bool, True, "brain", "when the prompt nears the model's window, write a "
+                                         "handoff document to the OS temp folder and continue with "
+                                         "the newest fifth of the window kept verbatim"),
+    "compact_trigger_fraction": (float, 0.0, "brain", "fraction of the context window that starts "
+                                                      "compaction; 0 means the window minus the "
+                                                      "reply budget, which is seven eighths at the "
+                                                      "default budget and moves if you raise it"),
+    "compact_keep_fraction": (float, 0.2, "brain", "how much of the window stays in the transcript "
+                                                   "word for word after a compaction"),
+    "skills_enabled": (bool, True, "skills", "let Eve load skill folders from data/skills"),
+    "skills_in_prompt": (bool, True, "skills", "list the installed skills, one line each, in every "
+                                               "prompt so she knows they exist"),
+    "world_context_chars": (int, 0, "brain", "how much of the room to describe in every prompt; 0 "
+                                             "scales with brain_context, so a 128k model is told "
+                                             "where everything is and a small local one is not "
+                                             "drowned in it"),
     # voice
     "voice_name": (str, "female", "voice", "omni TTS voice: female or male"),
     "voice_lang": (str, "en", "voice", "omni TTS language code"),
@@ -110,7 +142,16 @@ SPEC: dict[str, tuple] = {
     # gui and data
     "gui_host": (str, "127.0.0.1", "gui", "http bind for the web app"),
     "gui_port": (int, 8790, "gui", "http port for the web app"),
-        "gui_browser": (str, "auto", "gui", "which browser opens the page: auto (firefox, then edge, "
+        "avatar_motion": (bool, True, "motion", "play body clips from the motion pack when she moves, "
+                                        "lifts things or feels something"),
+    "motion_idle": (str, "neutral_idle", "motion", "the clip that plays while she stands still; "
+                                                   "empty keeps the procedural breathing only"),
+    "motion_blend": (float, 0.0, "motion", "how strongly clips drive the skeleton, 0-1; 0 means "
+                                           "automatic: full strength on the pack's own rigs, less on "
+                                           "a stock VRM whose bone axes differ"),
+    "avatar_body": (str, "", "motion", "which VRM to load; empty is the uploaded avatar, otherwise "
+                                       "a name from GET /api/bodies"),
+    "gui_browser": (str, "auto", "gui", "which browser opens the page: auto (firefox, then edge, "
                                         "then chrome), firefox, chrome, edge, brave, none"),
     "data_dir": (str, str(ROOT / "data"), "gui", "sessions, media, memory, uploads"),
     "log_level": (str, "INFO", "gui", "DEBUG, INFO, WARNING or ERROR"),
@@ -280,6 +321,7 @@ class Config:
                 "logs": self.root / "logs",
                 "work": Path(self.get("workspace")),
                 "web": self.root / "web",
+                "skills": data / "skills",
             }
         for key, path in out.items():
             if key == "memory":

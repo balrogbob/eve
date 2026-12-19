@@ -302,3 +302,30 @@ def test_tool_events_are_published_with_a_digest(cfg):
     assert "tool_result" in names
     payload = next(d for e, d in events if e == "tool_result")
     assert payload["ok"] is True and payload["ms"] >= 0
+
+
+def test_look_around_reports_the_cone_it_lookd_through(cfg, monkeypatch):
+    """A frame is an observation about a wedge of space, not an inventory of the room. That has to be
+    in the text the brain reads, or a missing stool becomes a room without stools."""
+    tools, world, _, _ = make_tools(cfg)
+    world.build(prop_count=1)
+    monkeypatch.setattr(world, "request_frame",
+                        lambda camera, w, h, t: (b"\xff\xd8\xff\xe0eyes", "from your own eyes"))
+    result = tools.call("look_around", {"yaw": 0.0, "question": "what is on the table?"})
+    text = result["text"]
+    assert result["ok"], result
+    assert "deg cone" in text and "deg down" in text, text
+    assert "straight ahead" in text
+    assert "narrow cone" in text and "authority on what exists" in text, text
+
+
+def test_a_desktop_fallback_is_named_as_not_her_own_eyes(cfg, monkeypatch):
+    tools, world, _, _ = make_tools(cfg)
+    world.build(prop_count=1)
+    monkeypatch.setattr(world, "request_frame", lambda camera, w, h, t: (None, "no tab answered"))
+    monkeypatch.setattr(tools_mod.capture, "grab_screen",
+                        lambda max_w: (b"\xff\xd8\xff\xe0screen", "image/jpeg", "the screen", 1280))
+    result = tools.call("look_around", {})
+    assert result["ok"], result
+    assert "not what your own eyes saw" in result["text"], result["text"]
+    assert result.get("fallback") is True

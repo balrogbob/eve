@@ -37,6 +37,22 @@ return audio or images return raw bytes with the right `Content-Type`.
 | `POST /api/omni/restart` | relaunches llama-server through `scripts/launch_omni.ps1`, waits for health, replies with `GET /api/health` content |
 | `POST /api/omni/stop` | stops it (PID file) |
 
+### motion, bodies and skills
+
+| Route | Body / result |
+| --- | --- |
+| `GET /api/motion` | the clip manifest: `{schema, source, clips[], bind, bind_joints, bind_note, reach}`. `bind` is one entry per joint of the skeleton the clips were baked from - `axis` (where the bone points in its own frame), `second` (a non-collinear branch that resolves the roll about it), `second_from` (`authored`, `parent_projection`, or `degenerate`) and `length_mm`. It lives here because it belongs to the hierarchy, not to a clip, so a client has a basis before it fetches anything. `reach` gives the source chain lengths (hips to hand, thigh, shin) to fit bodies whose limbs are a different length - **for translation only; rotations are never scaled** |
+| `GET /api/motion/<name>.json` | one clip's **frames** (`joints`, `tracks`, `bind_overrides`), never the manifest row: a route ending in `.json` that answers with an index entry looks like a working animation and renders a body frozen in its bind pose |
+| `GET /api/bodies` | `{bodies: [{name, url, bytes, pack, tuned_for_motion}], clips, authored_for}`. The uploaded avatar leads when there is one; `web/animations/bodies.json` is the same list generated offline for mock mode, and the server is authoritative because it sees uploads made after the file was written |
+| `GET /api/skills` | `{enabled, dir, index, skills[]}` where each skill has `name`, `title`, `description`, `document`, `url`, `bytes`, `files`, `extras[]`, `use_when`, `updated` |
+| `GET /api/skill/<name>` | `{name, body}` - the skill document, as text the drawer can show |
+| `PUT /api/skill?name=&path=` | raw bytes of one file inside a skill folder; the reply says `loadable`, which stays false until a `SKILL.md` or README arrives, so a multi-file folder upload can report progress |
+| `POST /api/skills/zip` | a zip of one skill folder (a single wrapping directory is stripped and names the skill); `?name=` overrides |
+| `DELETE /api/skill/<name>` | `{ok, removed}` |
+| `POST /api/compact` | `{ok, path, tokens_before, tokens_after, kept, window, ms}` - or `{ok: false, error}` with the history untouched |
+
+Two rules that were bugs once. **Skill names** follow one rule - the skill namespace (`eve.skills.safe_name`) allows letters, digits, dot, dash and spaces, *not* the uploaded-file rule that forbids them - and the routes `unquote` the path segment, so `Ledger Watch` can be installed, read and deleted by the same name; when PUT used the file rule, `POST /api/skills/zip` happily created folders that `GET` and `DELETE` could not address. **Clip files**: every manifest clip entry carries `file` (the static path, always served) and `routes` (static then API), because a manifest that 404s produces a still body and screenshots that look like an animation bug.
+
 ### talking and senses
 
 | Route | Body / result |
@@ -109,6 +125,8 @@ Two rules keep a reconnecting tab honest without duplicating what it already has
 | `chat_delta` | `{turn_id, text}` brain reply tokens while streaming | all |
 | `chat_agent` | `{turn_id, text, ms, usage}` final agent text | all |
 | `tool_call` | `{turn_id, id, name, args}` | all |
+| `motion` | `{name, ms, loop, weight, category, file, source}` - a body clip to play; `source` says which verb asked for it. Emitted by the tool layer, so the brain does not have to remember to move |
+| `compaction` | `{path, tokens_before, tokens_after, kept, window, ms}` - the older part of the conversation was summarised into a handoff document in the OS temp folder |
 | `tool_result` | `{turn_id, id, name, ok, summary, ms}` | all; `id` is the `tool_call` id, and a call whose provider sent no id gets `{turn_id}-c{n}` so the row can still be closed |
 | `speech_start` | `{turn_id, rate:24000, voice, lang, text}` | all |
 | `speech_chunk` | `{turn_id, seq, pcm_b64, frames}` s16 mono 24 kHz, ~120 ms each | all |
@@ -316,7 +334,21 @@ Every control writes through `POST /api/config` (server is the source of truth) 
 
 ```
 omni_base_url=http://127.0.0.1:9931/v1     omni_model=eve-omni        omni_timeout_s=180
-brain_timeout_s=300                            # a queued local model is slow on purpose
+brain_timeout_s=300
+context_compact=true
+compact_trigger_fraction=0
+compact_keep_fraction=0.2
+avatar_motion=true
+motion_idle=neutral_idle
+motion_blend=0
+avatar_body=
+skills_enabled=true
+skills_in_prompt=true                            # a queued local model is slow on purpose
+brain_context=524288                           # learned from GET /v1/models; sizes the room list
+world_context_chars=0                          # 0 = scale with brain_context; set it to pin the size
+brain_max_tokens=0                             # 0 = one eighth of brain_context (thinking included)
+brain_reasoning_cap=0                          # 0 = three quarters of the output budget
+brain_context_detected=524288                  # what the endpoint last claimed; brain_context is used
 omni_binary=<abs path to llama-server.exe> omni_model_path=…Q6_K.gguf  omni_mmproj_path=…BF16.gguf
 omni_device=Vulkan0                        omni_ctx=16384             omni_port=9931
 brain_provider=openrouter                  brain_base_url=            brain_api_key=

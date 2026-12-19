@@ -61,6 +61,9 @@ as *its own* eyes and falls back to the desktop.
 | `server.py` | stdlib HTTP: routes, static with import-map injection, SSE, uploads | the API surface |
 | `memory.py` | SQLite + FTS5 notes with a LIKE fallback | recall |
 | `transcript.py` | JSONL sessions: `meta` then one `turn` each, media by reference | the training-data shape |
+| `compact.py` | the compaction rules: window minus reply budget as the trigger, the user's own handoff prompt, the OS temp folder, and a verbatim tail | shortening a session about to hit the wall |
+| `skills.py` | skill folders in `data/skills`: front matter, the one-line index, guided reads, uploads and zips | installed instructions that are not hard-coded persona |
+| `motion.py` | the clip manifest: which verb triggers which clip, which names `set_gesture` may offer, which bodies the clips were authored for | why the body moves without the model asking |
 | `browser.py` | finds an installed browser by name on Windows (the registry names installations `Firefox-308046B0AF4A39CB`, which defeats `webbrowser.get`) and opens the page in it; `auto` prefers Firefox, then Edge, then Chrome, because the 3D world wants hardware acceleration |
 | `devices.py` | device *name* → device *id*, default fallback | why renaming a mic doesn't break config |
 | `log.py` | console + rotating file + the ring that feeds `/api/logs` and the UI log | observability |
@@ -69,6 +72,24 @@ as *its own* eyes and falls back to the desktop.
 `docs/CONTRACT.md` is the frozen wire contract (routes, events, `eve.world/1`, the C ABI). The web
 app and the audio library were built against it in parallel; if you change one side, change it there
 first.
+
+## Three things that happen around a turn, not in it
+
+**Compaction** is checked before the brain is called, using the token count the endpoint last
+reported rather than a guess: at `trigger_tokens` - the window minus the reply budget - the agent
+asks for a handoff document, files it in the OS temp folder, and rebuilds `history` as the newest
+fifth kept verbatim plus that document as a message. The header (persona, senses, room) is rebuilt
+fresh every turn anyway, so it survives for free. A failed or empty compaction changes nothing at
+all, which matters more than the compaction working.
+
+**Skills** cost one line each. `context_messages` appends the index and `use_skill` fetches the body
+on demand, so twenty installed skills do not eat the window; the skill tools disappear from
+`definitions()` when nothing is installed, so the brain is never offered a verb that returns nothing.
+
+**Motion** is emitted by the tool layer, not by the brain: after a successful `lift_object` the tools
+look up the clip the manifest associates with that verb and publish a `motion` event. That is
+deliberate - the brain has enough to think about, the animation is a fact about which tool just ran,
+and a model that has to remember to gesture will eventually stop gesturing.
 
 ## A turn, step by step
 
@@ -109,6 +130,34 @@ first.
 * `look_around` composes a camera from the avatar's head, `app.render_from()` asks the current
   render-owner tab for a JPEG, and the answer comes back through `POST /api/world/render_done` on a
   `threading.Event`. That's the only time the server waits on a browser.
+
+## Events, replay and correlation
+
+The hub is the only path from server to page, and three rules keep a page honest about what it has
+already seen:
+
+| rule | why it exists |
+| --- | --- |
+| `speech_chunk` and physics `world_patch` are **ephemeral**: no `id:` line, not appended to the ring | a 20 s sentence is ~167 chunks and a settling object emits a patch per tick; left in the ring they evicted the conversation, so a reconnecting tab lost its history and a fresh one re-rendered 500 events |
+| a first-time listener (no `Last-Event-ID`) is **not** replayed the chat events | the page rebuilds the transcript from `GET /api/sessions`; replaying the ring's copy drew every bubble twice. `Last-Event-ID: 0` means "from the beginning" and does get them |
+| `tool_result` echoes the `tool_call` `id` and `turn_id`; missing provider ids are replaced with `{turn_id}-c{n}` | the page matches a result to the row it opened. Without it every tool looked like it was still running, and a blank second row appeared beside it |
+| Brain patience | `brain_timeout_s` is 300 s, and the read timeout is part of the brain client's
+  cache key, so raising it takes effect on the next call instead of waiting for a restart |
+| Room description budget | the injected description of the room is sized from `brain_context`, which
+  is learned from `GET /v1/models` at boot and can be pinned with `world_context_chars`: at least
+  128k tokens gets 9000 characters and every surface named, 32k gets 3500, 8k gets 1600, and an
+  endpoint that will not say gets the cautious 900. We generated the room, so being verbose is free
+  information - the only reason to trim is a small window. `python -m eve world describe` prints what
+  the brain is actually told, and says when it cut the list short |
+| Token budgets | output is `brain_max_tokens` or one eighth of `brain_context`; thinking is `brain_reasoning_cap` or three quarters of the output. The thinking cap goes out as both `reasoning.budget_tokens` and `thinking_budget` because servers disagree on the spelling and an unknown field is ignored harmlessly. If the model still spends everything reasoning (`finish_reason: length` with no text), `think` retries once with a doubled budget and an "answer now" nudge, and if that fails too the agent says so out loud rather than returning silence - 600 output tokens was the original setting and a reasoning model hit the wall before it said a word |
+| Absence of evidence | `look_around` returns the bearing, cone angle and camera tilt it used, plus a
+  standing note that anything outside the frame may still be in the room. A 2B model reading a narrow
+  cone is for *reading* detail, never for proving that something does not exist |
+
+Two related patience decisions: the transcript does not mirror physics patches either (one drag was
+writing 24 noise lines into data meant for training), and `brain_timeout_s` is 300 s with the read
+timeout folded into the brain client's cache key, so raising it for a queueing local model takes
+effect on the next call rather than after a restart.
 
 ## Threading
 

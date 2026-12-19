@@ -34,6 +34,15 @@ const { createLipsync } = await want("./lipsync.js", "lipsync.js");
 const { createWorld } = await want("./world.js", "world.js");
 const { createControls } = await want("./controls.js", "controls.js");
 const { createMic } = await want("./mic.js", "mic.js");
+
+// motion is optional by design: no module, no manifest, or a clip that will not fetch leaves the
+// body exactly as she was before it existed
+let createMotion = null;
+try {
+  ({ createMotion } = await import("./motion.js"));
+} catch (e) {
+  console.info(`[main] motion.js not loaded (${e.message}); using procedural animation only`);
+}
 const { createMock } = E.mock ? await want("./mock.js", "mock.js") : { createMock: null };
 
 window.__EVE.boot = true;
@@ -75,8 +84,10 @@ const state = {
   lastTurn: null,
   speaking: false,
   droppedOnce: false,
+  avatarMeta: null,
   probe: new URLSearchParams(location.search).get("probe") === "1",
   probed: false,
+  adoptSeq: 0,
 };
 
 // ---------------------------------------------------------------- ui
@@ -130,9 +141,11 @@ const avatar = createAvatar({ engine, ui, quality: state.quality });
 const world = createWorld({
   engine, level, avatar, api, ui,
   hooks: {
-    applyAvatar: (patch, opts) => {
+    applyAvatar: (raw, opts) => {
+      // the snapshot carries the avatar object; a patch wraps it in {op:"avatar", avatar:{...}}
+      const patch = raw && raw.avatar ? raw.avatar : (raw || {});
+      state.avatarMeta = patch;
       avatar.setTransform(patch, !!(opts && opts.snap) || !!patch.snap);
-      if (patch.yaw !== undefined) { /* handled inside */ }
     },
     applyCamera: (patch) => engine.setCameraSpec(patch),
     applyBody: (op) => {
@@ -145,15 +158,67 @@ const world = createWorld({
   },
 });
 const mic = createMic({ api, ui });
+const motion = createMotion
+  ? createMotion({
+      avatar, ui,
+      hooks: {
+        onWeight: (w) => {
+          if (controls && controls.syncMotionWeight) { controls.syncMotionWeight(w); }
+          if (controls && controls.motionReport) { controls.motionReport(); }
+        },
+        onBodies: () => { if (controls && controls.refreshBodies) { controls.refreshBodies(); } },
+        onPlay: (clip, opts) => ui.activity(`motion ${clip.name}${opts.source ? ` (${opts.source})` : ""} ` +
+                                            `${clip.duration_ms || Math.round((clip.duration || 0) * 1000)} ms` +
+                                            `${clip.loop ? " loop" : " once"}`, "body"),
+      },
+    })
+  : {
+      enabled: false, reason: "motion.js not loaded", clips: [], bodies: [], weight: 0,
+      loadManifest: async () => null, loadBodies: async () => [], attach: () => null, detach: () => null,
+      play: () => false, stop: () => false, playGesture: () => false, playExpressionClip: () => false,
+      setPosture: () => null, setWeight: () => 0, setBody: () => null, update: () => false,
+      startIdle: () => false, clipNames: () => [], clipMeta: () => null, hasClip: () => false,
+      state: () => ({ enabled: false, reason: "motion.js not loaded", clips: 0, playing: [] }),
+      describe: () => "motion.js not loaded",
+    };
+// every avatar swap has to re-resolve the skeleton and re-capture the rest pose
+{
+  const loadUrl = avatar.loadUrl.bind(avatar);
+  const loadBytes = avatar.loadBytes.bind(avatar);
+  avatar.loadUrl = async (url, name) => {
+    const r = await loadUrl(url, name);
+    motion.setBody(motionBodyForUrl(url));
+    motion.attach();
+    return r;
+  };
+  avatar.loadBytes = async (bytes, name) => {
+    const r = await loadBytes(bytes, name);
+    motion.setBody(null);
+    motion.attach();
+    return r;
+  };
+  avatar.clear = ((clear) => () => { const r = clear(); motion.detach(); return r; })(avatar.clear.bind(avatar));
+}
+function motionBodyForUrl(url) {
+  const found = (motion.bodies || []).find((b) => b.url === url || b.name === url);
+  return found || null;
+}
+function pickBody(nameOrUrl) {
+  const want = String(nameOrUrl || "").trim().toLowerCase();
+  if (!want) { return null; }
+  return (motion.bodies || []).find((b) => String(b.name).toLowerCase() === want ||
+    String(b.name).toLowerCase().startsWith(want) ||
+    String(b.url).toLowerCase() === want || String(b.url).toLowerCase().endsWith(`/${want}.vrm`)) || null;
+}
 const controls = createControls({
-  api, ui, engine, avatar, world, level, mic,
+  api, ui, engine, avatar, world, level, mic, motion,
   onQualityChange: (q, opts) => applyQuality(q, opts),
   onConfigSaved: (cfg) => { if (cfg && cfg.quality) { state.quality = normalizeQuality(cfg.quality); } },
   onWorldLoaded: async (result) => {
     // only adopt a snapshot we actually got back; a failed build must leave the scene standing
     const snap = await api.world();
     if (snap.ok && snap.data && (snap.data.schema === "eve.world/1" || snap.data.level)) {
-      await adoptWorld(snap.data);
+      await queueAdopt(snap.data, "boot adopt");
     } else {
       ui.activity("load answered but GET /api/world gave no snapshot: keeping the current scene", "warn");
     }
@@ -197,10 +262,35 @@ function toggleGrid() {
   api.postConfig({ quality: { show_grid: state.quality.show_grid } });
 }
 
+// ---------------------------------------------------------------- settings that steer the player
+function applyMotionSettings(cfg = {}) {
+  if (!cfg || typeof cfg !== "object") { return; }
+  if (cfg.avatar_motion === undefined && cfg.motion_blend === undefined && cfg.motion_idle === undefined) {
+    return;
+  }
+  if (cfg.avatar_motion !== undefined) { motion.setMaster(!!cfg.avatar_motion); }
+  if (cfg.motion_blend !== undefined) { motion.setBlend(Number(cfg.motion_blend) || 0); }
+  if (cfg.motion_idle !== undefined) { motion.setIdle(String(cfg.motion_idle || "")); }
+  if (controls.syncMotionWeight) { controls.syncMotionWeight(motion.weight); }
+  ui.activity(`motion settings from config: ${motion.master ? "on" : "off"}, ` +
+              `blend setting ${motion.blendSetting} (effective ${motion.weight.toFixed(2)}), ` +
+              `idle "${motion.idle || "(none)"}"`, "body");
+}
+
 // ---------------------------------------------------------------- world adoption
 async function adoptWorld(snapshot = {}) {
   state.snapshot = snapshot;
-  ui.setRev(snapshot.rev ?? 0);
+  if (!world.shouldAdopt(snapshot)) {
+    ui.activity(`world snapshot rev ${snapshot.rev ?? "?"} is older than rev ${world.rev}: keeping ` +
+                `the current scene (the stream replays its ring buffer on connect)`, "info");
+    return snapshot;
+  }
+  // claim the rev before anything is awaited: while the level and the prop glbs load, patches that
+  // name objects do not exist yet and world.applyPatch queues them rather than dropping them
+  world.loading = true;
+  world.rev = Math.max(world.rev, Number(snapshot.rev) || 0);
+  const adopt = ++state.adoptSeq;
+  ui.setRev(world.rev);
   if (snapshot.quality) { applyQuality(snapshot.quality, { notify: false }); }
   const desc = snapshot.level || {};
   if (desc.asset) { controls.preselectWorld(String(desc.asset), String(desc.variant || "")); }
@@ -210,11 +300,25 @@ async function adoptWorld(snapshot = {}) {
     console.error("[main] level load failed", e);
     ui.toast(`level load failed: ${e.message}`, "error", 7000);
   }
+  if (adopt !== state.adoptSeq) {
+    // a newer snapshot was adopted while this one was loading; do not roll the room back
+    ui.activity(`world snapshot rev ${snapshot.rev ?? "?"} lost the race to rev ${world.rev}`, "info");
+    return snapshot;
+  }
   world.init(snapshot);
   engine.setBounds(level.bounds || (snapshot.level && snapshot.level.bounds) || null);
   level.setNavmeshVisible(!!state.quality.navmesh_visible);
   engine.grid.visible = !!state.quality.show_grid;
-  if (snapshot.avatar) { avatar.setTransform(snapshot.avatar, true); }
+  if (snapshot.avatar) {
+    // the snapshot owns her: position, yaw, face, and what she is holding, applied at once
+    avatar.setTransform(snapshot.avatar, true);
+    if (snapshot.avatar.expression) { avatar.setExpression(snapshot.avatar.expression, 1, 200); }
+    if (snapshot.avatar.gesture) { avatar.playGesture(snapshot.avatar.gesture, 600); }
+    const lookAt = snapshot.avatar.facing_object || snapshot.avatar.look;
+    if (lookAt) { avatar.setLook(lookAt); }
+    const held = snapshot.avatar.holding ? String(snapshot.avatar.holding) : null;
+    if (held && world.objects.has(held)) { world.attachToHand(world.objects.get(held), "right"); }
+  }
   if (snapshot.camera) {
     engine.setCameraSpec(snapshot.camera);
     ui.setCameraMode(snapshot.camera.mode || prefs.camMode);
@@ -250,10 +354,23 @@ async function adoptWorld(snapshot = {}) {
 }
 
 // ---------------------------------------------------------------- event dispatch
+// every world-state change goes through one chain, so an await in one handler cannot let the next
+// event overtake it. The boot snapshot joins the same chain.
+let eventChain = Promise.resolve();
+function queueWorldTask(task, label) {
+  eventChain = eventChain.then(task).catch((e) => console.error(`[main] ${label}`, e));
+  return eventChain;
+}
+function queueAdopt(snapshot, label = "adopt") {
+  return queueWorldTask(() => adoptWorld(snapshot), label);
+}
+
 async function handleEvent(type, data) {
   switch (type) {
     case "hello":
       state.clientId = data.client_id || null;
+      // a fresh stream can be a restarted server whose revs start over, so forget the old count
+      world.forgetRev();
       ui.setClientId(state.clientId);
       ui.setBrand(E.mock ? "mock server" : "live", E.mock ? "mock" : "live");
       ui.activity(`hello, client ${state.clientId || "?"} at rev ${data.rev ?? "-"}`, "info");
@@ -267,6 +384,8 @@ async function handleEvent(type, data) {
       if (data.camera) { engine.setCameraSpec(data.camera); }
       if (data.brain) { ui.stat("brain", `${data.brain.provider || ""} ${data.brain.model || ""}`, "ok"); }
       controls.syncFromConfig(data);
+      if (data.avatar_motion !== undefined || data.motion_blend !== undefined ||
+          data.motion_idle !== undefined) { applyMotionSettings(data); }
       // a config event only changes the avatar line while nothing is loaded locally
       if (data.avatar && data.avatar.url && !avatar.present) {
         ui.setAvatar(data.avatar.bytes ? "stored" : "capsule", data.avatar.bytes ? "ok" : "warn");
@@ -306,10 +425,22 @@ async function handleEvent(type, data) {
       break;
     case "expression":
       avatar.setExpression(data.name, data.weight ?? 1, data.hold_ms ?? 1200);
+      // an expression also has body language; play it quietly when the pack has a clip for it
+      motion.playExpressionClip(data.name, 0.35);
       break;
     case "gesture":
-      avatar.playGesture(data.name, data.ms, data.loop);
+      // a gesture with a clip gets the clip; without one it is the procedural pose as before
+      if (!motion.playGesture(data.name, data.ms)) { avatar.playGesture(data.name, data.ms, data.loop); }
       break;
+    case "motion": {
+      const ok = motion.play(data.name, {
+        ms: data.ms, loop: data.loop, weight: data.weight, source: data.source,
+      });
+      if (!ok) {
+        ui.activity(`motion clip "${data.name}" is not in the pack${data.source ? ` (${data.source})` : ""}`, "warn");
+      }
+      break;
+    }
     case "head_look":
       avatar.setLook(data.target);
       ui.activity(`head look ${JSON.stringify(data.target)}`, "body");
@@ -321,6 +452,7 @@ async function handleEvent(type, data) {
       ui.setMicState("idle");
       break;
     case "avatar":
+      state.avatarMeta = data;
       avatar.setTransform(data);
       break;
     case "world_init":
@@ -397,8 +529,18 @@ async function interrupt() {
 
 // ---------------------------------------------------------------- stream lifecycle
 function wireStream() {
+  // World state events have to land in order. The stream replays world_init and then every patch
+  // since, and adoptWorld awaits the level and the props, so the patches used to overtake it and
+  // the older snapshot finished last - that is what put the furniture back after a refresh. Chat,
+  // audio and log lines do not care about that ordering, so they stay on the fast path and never
+  // queue behind a level load.
+  const ORDERED = new Set(["hello", "state", "world_init", "world_patch", "avatar", "config"]);
   stream.onEvent = (type, data, id) => {
-    Promise.resolve(handleEvent(type, data)).catch((e) => console.error("[main] event", type, e));
+    if (!ORDERED.has(type)) {
+      Promise.resolve(handleEvent(type, data)).catch((e) => console.error("[main] event", type, e));
+      return;
+    }
+    queueWorldTask(() => handleEvent(type, data), `event ${type}`);
   };
   stream.onStatus = (online, note) => {
     if (online) {
@@ -525,6 +667,10 @@ function tick(now) {
   world.update(dt);
   if (engine.frame(dt)) {
     avatar.update(dt, { visemes: lipsync.getVisemes(), lookResolver: (name) => world.resolveName(name) });
+    // clips multiply onto the bones after the humanoid has written its pose, so expressions,
+    // head look and the procedural life all survive underneath them
+    motion.update(dt, { walking: !!(state.avatarMeta && state.avatarMeta.walking) });
+    state.loopStarted = true;
     engine.setFocus(avatar.headWorld());
     engine.updateCamera(dt);
     engine.draw();
@@ -553,16 +699,33 @@ async function boot() {
   if (cfgRes.ok && cfgRes.data) {
     state.config = cfgRes.data;
     controls.syncFromConfig(cfgRes.data);
+    applyMotionSettings(cfgRes.data);
     if (cfgRes.data.quality) { applyQuality(cfgRes.data.quality, { notify: false }); }
   } else {
     ui.toast("no config from the server - running renderer-only (is python -m eve gui up?)", "warn", 9000);
   }
 
+  // the animation pack is static data: no manifest, or no motion.js, leaves her exactly as she was
+  await motion.loadManifest();
+  await motion.loadBodies();
+  if (controls.refreshMotion) { controls.refreshMotion(); }
+  const params = new URLSearchParams(location.search);
+  let rememberedBody = "";
+  try { rememberedBody = String(localStorage.getItem("eve.motion.body") || ""); } catch (e) { rememberedBody = ""; }
+  rememberedBody = (state.config && state.config.avatar_body) || params.get("body") || rememberedBody;
+
   const healthRes = await api.health();
   if (healthRes.ok) {
     ui.setHealth(healthRes.data);
     const stored = healthRes.data && healthRes.data.body && healthRes.data.body.avatar;
-    if (stored) { await avatar.loadUrl(api.avatarUrl()); }
+    const wanted = pickBody(rememberedBody);
+    if (wanted) {
+      ui.activity(`body ${wanted.name}${wanted.tuned_for_motion ? "" : " (stock rig: blend dialled back)"} ` +
+                  `from ${wanted.url}`, "body");
+      await avatar.loadUrl(wanted.url, wanted.name);
+    } else if (stored) {
+      await avatar.loadUrl(api.avatarUrl());
+    }
   } else {
     ui.stat("omni", "no backend", "warn");
   }
@@ -579,10 +742,24 @@ async function boot() {
     await avatar.loadUrl(avatarParam);
   }
 
+  // ?blend=0.6 and ?posture=sit set the mixer, ?motion=<clip> plays a clip as soon as the rig is
+  // ready: enough to compare a clip on a pack body and on the stock VRM without touching the drawer
+  const blendParam = params.get("blend");
+  if (blendParam !== null && Number.isFinite(Number(blendParam))) {
+    motion.setWeight(Number(blendParam));
+    if (controls.syncMotionWeight) { controls.syncMotionWeight(motion.weight); }
+  }
+  if (params.get("posture")) { motion.setPosture(params.get("posture")); }
+  const motionParam = params.get("motion");
+  if (motionParam && motionParam !== "off") {
+    const ok = motion.play(motionParam, { weight: motion.weight });
+    ui.activity(`boot motion ${motionParam}: ${ok ? "playing" : "not in the pack"}`, ok ? "body" : "warn");
+  }
+
   if (!E.mock) {
     // the snapshot arrives as world_init on connect; ask once too, in case the hub is slow
     const snap = await api.world();
-    if (snap.ok) { await adoptWorld(snap.data); }
+    if (snap.ok) { await queueAdopt(snap.data, "boot world"); }
     stream = new net.EventStream(api.streamUrl(), { onEvent: () => {}, onStatus: () => {} });
   } else {
     stream = mock.stream;
@@ -618,4 +795,4 @@ boot().catch((e) => {
 });
 
 // debug handle
-window.__eve = { state, ui, engine, api, world, avatar, level, lipsync, mic, controls, mock, applyQuality };
+window.__eve = { state, ui, engine, api, world, avatar, level, lipsync, mic, controls, motion, mock, applyQuality };

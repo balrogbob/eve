@@ -413,3 +413,129 @@ def test_a_new_tab_is_not_handed_a_second_copy_of_the_conversation(live, eve):
                         break
     assert any(str(d.get("text", "")).startswith("asked before") for d in seen_resume), \
         "a tab that dropped must get the events it missed"
+
+
+def test_skills_can_be_listed_uploaded_and_removed(live, eve):
+    with client_for(live) as client:
+        assert client.get("/api/skills").json()["skills"] == []
+        put = client.put("/api/skill", params={"name": "pouring-tea", "path": "SKILL.md"},
+                         content=b"# Pouring tea\nWarm cup, slow hands.\n")
+        assert put.status_code == 200 and put.json()["loadable"] is True, put.text
+        listed = client.get("/api/skills").json()
+        assert [s["name"] for s in listed["skills"]] == ["pouring-tea"]
+        assert "Warm cup" in client.get("/api/skill/pouring-tea").json()["body"]
+        client.put("/api/skill", params={"name": "pouring-tea", "path": "guides/temperature.md"},
+                   content=b"60 degrees.\n")
+        entry = client.get("/api/skills").json()["skills"][0]
+        assert entry["extras"] == ["guides/temperature.md"]
+        assert client.delete("/api/skill/pouring-tea").json()["removed"] == "pouring-tea"
+        assert client.get("/api/skill/pouring-tea").status_code == 404
+        assert client.delete("/api/skill/ghost").status_code == 404
+
+
+def test_an_upload_that_is_not_markdown_is_refused_without_desyncing_the_socket(live, eve):
+    with client_for(live) as client:
+        bad = client.put("/api/skill", params={"name": "boring name!", "path": "SKILL.md"},
+                         content=b"body")
+        assert bad.status_code == 400, bad.text
+        # the connection must still work: a half-read body used to poison the next request
+        assert client.get("/api/health").status_code == 200
+
+
+def test_a_skill_zip_installs_the_folder_it_wraps(live, eve):
+    import io
+    import zipfile
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("reporting/SKILL.md", b"# Reporting\nTwo sentences.\n")
+        archive.writestr("__MACOSX/._SKILL.md", b"junk")
+    with client_for(live) as client:
+        response = client.post("/api/skills/zip", content=buffer.getvalue(),
+                               headers={"Content-Type": "application/zip"})
+        assert response.status_code == 200 and response.json()["name"] == "reporting", response.text
+        assert any(s["name"] == "reporting" for s in client.get("/api/skills").json()["skills"])
+        bad = client.post("/api/skills/zip", content=b"not a zip")
+        assert bad.status_code == 400 and "zip" in bad.text
+
+
+def test_compaction_over_http_reports_the_document_it_wrote(live, eve, monkeypatch, tmp_path):
+    import pathlib
+    from eve import compact as compact_mod
+    original = compact_mod.write_handoff
+    monkeypatch.setattr(compact_mod, "write_handoff",
+                        lambda text, directory=None, focus="": original(text, tmp_path,
+                                                                        focus=focus))
+    for i in range(6):
+        eve.agent.history.append({"role": "user", "content": f"thing {i} " + "y" * 200})
+        eve.agent.history.append({"role": "assistant", "content": f"done {i}"})
+    with client_for(live) as client:
+        body = client.post("/api/compact", json={"focus": "the bar"}).json()
+    assert body["ok"], body
+    written = pathlib.Path(body["path"])
+    assert written.is_file() and written.parent == tmp_path
+    assert "handoff" in written.read_text(encoding="utf-8") or body["tokens_before"] > 0
+    assert eve.agent.history[-1]["content"].startswith("(earlier conversation compacted")
+
+
+def test_the_motion_pack_is_reported_in_health(live, eve):
+    with client_for(live) as client:
+        body = client.get("/api/health").json()
+    assert "motion" in body["body"] and body["body"]["motion"]["clips"] >= 1, body["body"]["motion"]
+    assert "skills" in body
+
+
+def test_the_body_picker_reports_what_is_actually_on_disk(live, eve):
+    """The drawer offers bodies. It should offer ones the app can serve, and say which of them the
+    clips were authored for."""
+    with client_for(live) as client:
+        body = client.get("/api/bodies").json()
+    assert isinstance(body["bodies"], list) and body["bodies"], body
+    for entry in body["bodies"]:
+        assert entry["url"].startswith(("/samples/", "/api/uploads", "/api/avatar")), entry
+        assert entry["bytes"] > 0 and "tuned_for_motion" in entry
+    assert set(body["authored_for"]) <= {e["name"] for e in body["bodies"]}
+    assert body["clips"] == len(eve.motion.clips())
+
+
+def test_the_motion_routes_serve_the_index_and_the_frames(live, eve):
+    """A route called `.json` has to carry frames. The manifest row would look like a working
+    animation to a client and render nothing at all."""
+    with client_for(live) as client:
+        index = client.get("/api/motion").json()
+        assert index["clips"] and index["bind_joints"] == len(index["bind"])
+        name = index["clips"][0]["name"]
+        clip = client.get(f"/api/motion/{name}.json")
+        assert clip.status_code == 200, clip.text
+        body = clip.json()
+        assert body["name"] == name and body["tracks"] and body["joints"]
+        assert "fps" in body and body["frames"] >= 1
+        # the manifest is the one that ships, and it points at paths that exist
+        entry = next(c for c in index["clips"] if c["name"] == name)
+        assert entry["file"] == f"/animations/{name}.json", entry
+        assert client.get("/api/motion/ghost.json").status_code == 404
+        assert client.get("/api/motion/../../config.json").status_code in (400, 404)
+
+
+def test_a_skill_name_with_spaces_works_through_every_route(live, eve):
+    """PUT used the uploaded-file rule, which forbids spaces, while the zip route used the skill
+    rule, which allows them. A folder called Crate Ledger could be installed and then never
+    addressed, because the route also forgot to unquote the path segment."""
+    body = ("---\nname: Crate Ledger\ndescription: Count what is in the crate.\n"
+            "use_when: the user asks about stock\n---\nOpen the ledger, count the crates, say one "
+            "number.\n")
+    with client_for(live) as client:
+        put = client.put("/api/skill", params={"name": "Crate Ledger", "path": "SKILL.md"},
+                         content=body.encode("utf-8"))
+        assert put.status_code == 200, put.text
+        assert put.json()["loadable"] is True, put.json()
+        assert any(s["name"] == "Crate Ledger" for s in client.get("/api/skills").json()["skills"])
+        doc = client.get("/api/skill/Crate%20Ledger")
+        assert doc.status_code == 200, doc.text
+        assert "count the crates" in doc.json()["body"]
+        client.put("/api/skill", params={"name": "Crate Ledger", "path": "guides/tally.md"},
+                   content=b"one number.\n")
+        entry = next(s for s in client.get("/api/skills").json()["skills"]
+                     if s["name"] == "Crate Ledger")
+        assert entry["extras"] == ["guides/tally.md"]
+        assert client.delete("/api/skill/Crate%20Ledger").json()["removed"] == "Crate Ledger"
+        assert client.get("/api/skill/Crate%20Ledger").status_code == 404
